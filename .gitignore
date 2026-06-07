@@ -1,0 +1,43 @@
+﻿# ===== 민감 정보 =====
+.env
+.env.local
+*.pem
+*.key
+
+# ===== Python =====
+__pycache__/
+*.pyc
+*.pyo
+
+# ===== DB 파일 =====
+clan_bot.db
+clan_bot.db-journal
+*.db
+*.sqlite
+*.sqlite3
+
+# ===== C# / .NET 빌드 (사용자 구조에 맞춤) =====
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+
+# ===== 리플레이 =====
+*.rofl
+output.json
+replays/
+uploads/
+
+# ===== IDE =====
+.vscode/
+.idea/
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 로그 =====
+*.log
+logs/

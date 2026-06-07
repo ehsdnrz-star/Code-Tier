@@ -1,0 +1,187 @@
+"""
+rating.py — 레이팅 계산 로직
+
+요소:
+1. ELO 기본 변동 (승/패 + 양팀 평균 레이팅)
+2. 포지션 배율 (주 100% / 서브 80% / 그 외 60%)
+3. 기여도 보너스 (KDA + 데미지 점유율, ±5점)
+4. 연승/연패 보정 (3연승 보너스, 3연패 손실 완화)
+"""
+
+from typing import List, Tuple
+from config import (
+    K_FACTOR, MAIN_POSITION_MULT, SUB_POSITION_MULTS, OFF_POSITION_MULT,
+    STREAK_BONUS_THRESHOLD, STREAK_BONUS_AMOUNT, STREAK_LOSS_DAMPENING,
+    CONTRIBUTION_MAX
+)
+
+
+def expected_score(rating_a: float, rating_b: float) -> float:
+    """ELO 예상 승률"""
+    return 1 / (1 + 10 ** ((rating_b - rating_a) / 400))
+
+
+def calc_position_multiplier(played_position: str, main_position: str,
+                             sub_positions: List[str],
+                             sub_mults: List = None) -> Tuple[float, str]:
+    """
+    플레이한 포지션 vs 등록 포지션 비교 → 배율 + 분류 반환
+
+    sub_mults가 주어지면 그 값을 우선 사용, 없으면 기본 슬롯 배율
+    """
+    if not played_position or not main_position:
+        return OFF_POSITION_MULT, "미등록"
+
+    played = played_position.strip().lower()
+    main = main_position.strip().lower()
+
+    if played == main:
+        return MAIN_POSITION_MULT, "메인포지션"
+
+    sub_mults = sub_mults or []
+
+    for idx, sub in enumerate(sub_positions):
+        if not sub or not sub.strip():
+            continue
+        if played == sub.strip().lower():
+            # 커스텀 배율 우선
+            if idx < len(sub_mults) and sub_mults[idx] is not None:
+                mult = sub_mults[idx]
+            elif idx < len(SUB_POSITION_MULTS):
+                mult = SUB_POSITION_MULTS[idx]
+            else:
+                mult = SUB_POSITION_MULTS[-1]
+            return mult, f"서브{idx + 1}"
+
+    return OFF_POSITION_MULT, "비등록"
+
+
+def calc_contribution_score(kda: float, damage_share: float,
+                            position: str) -> float:
+    """
+    기여도 점수 (±CONTRIBUTION_MAX)
+
+    KDA 점수 (-3 ~ +3):
+      KDA 5.0↑    → +3
+      KDA 3.0~5.0 → +1.5
+      KDA 2.0~3.0 → 0
+      KDA 1.0~2.0 → -1.5
+      KDA 1.0↓    → -3
+
+    데미지 점유율 (-2 ~ +2):
+      포지션별 기준 점유율과의 차이로 계산
+      탑/미드/원딜: 25% 기준
+      정글: 20% 기준
+      서폿: 10% 기준
+    """
+    # KDA 점수
+    if kda >= 5.0:
+        kda_score = 3.0
+    elif kda >= 3.0:
+        kda_score = 1.5
+    elif kda >= 2.0:
+        kda_score = 0.0
+    elif kda >= 1.0:
+        kda_score = -1.5
+    else:
+        kda_score = -3.0
+
+    # 데미지 점유율 점수 (포지션별 기대치)
+    expected_share = {
+        "Top": 0.22, "Middle": 0.25, "Bot": 0.27,
+        "Jungle": 0.20, "Supporter": 0.10
+    }.get(position, 0.20)
+
+    # 기대치 대비 ±10% 차이를 점수로 환산
+    diff = damage_share - expected_share
+    dmg_score = max(-2.0, min(2.0, diff * 20))  # 5%당 1점
+
+    total = kda_score + dmg_score
+    return max(-CONTRIBUTION_MAX, min(CONTRIBUTION_MAX, total))
+
+
+def calc_streak_adjustment(elo_change: float, current_streak: int,
+                           won: bool) -> Tuple[float, str]:
+    """
+    연승/연패 보정
+    반환: (보정된 ELO 변동량, 적용된 보정 설명)
+    """
+    # 현재 결과를 반영한 가상 streak
+    if won:
+        # 이번에 이겼으니까 streak이 더 늘어남
+        future_streak = current_streak + 1 if current_streak >= 0 else 1
+        # 3연승 이상 → 보너스
+        if future_streak >= STREAK_BONUS_THRESHOLD:
+            return elo_change + STREAK_BONUS_AMOUNT, f"{future_streak}연승 보너스 +{STREAK_BONUS_AMOUNT}"
+    else:
+        # 이번에 졌음
+        future_streak = current_streak - 1 if current_streak <= 0 else -1
+        # 3연패 이상 → 손실 완화
+        if abs(future_streak) >= STREAK_BONUS_THRESHOLD:
+            damped = elo_change * STREAK_LOSS_DAMPENING
+            return damped, f"{abs(future_streak)}연패 완화 ×{STREAK_LOSS_DAMPENING}"
+
+    return elo_change, ""
+
+
+def calculate_rating_change(
+    current_rating: float,
+    team_avg: float,
+    opponent_avg: float,
+    won: bool,
+    played_position: str,
+    main_position: str,
+    sub_positions: List[str],
+    kda: float,
+    damage_share: float,
+    current_streak: int,
+    sub_mults: List = None
+) -> dict:
+    """
+    종합 레이팅 변동 계산
+    반환: {
+        new_rating, total_change, elo_change, position_mult,
+        position_type, contribution, streak_note, ...
+    }
+    """
+    # 1. 기본 ELO 변동
+    exp = expected_score(current_rating, opponent_avg)
+    actual = 1.0 if won else 0.0
+    elo_change = K_FACTOR * (actual - exp)
+
+    # 2. 포지션 배율
+    pos_mult, pos_type = calc_position_multiplier(
+        played_position, main_position, sub_positions, sub_mults
+    )
+    elo_change *= pos_mult
+
+    # 3. 기여도 보너스 (±5)
+    contribution = calc_contribution_score(kda, damage_share, played_position)
+
+    # 4. 연승/연패 보정
+    streak_adjusted, streak_note = calc_streak_adjustment(
+        elo_change, current_streak, won
+    )
+
+    # 5. 합산
+    total_change = streak_adjusted + contribution
+    new_rating = max(100, current_rating + total_change)
+
+    # 새 연승 streak
+    if won:
+        new_streak = current_streak + 1 if current_streak >= 0 else 1
+    else:
+        new_streak = current_streak - 1 if current_streak <= 0 else -1
+
+    return {
+        "new_rating":     new_rating,
+        "total_change":   total_change,
+        "elo_change":     streak_adjusted,
+        "elo_raw":        elo_change / pos_mult if pos_mult else 0,
+        "position_mult":  pos_mult,
+        "position_type":  pos_type,
+        "contribution":   contribution,
+        "streak_note":    streak_note,
+        "new_streak":     new_streak,
+        "is_main":        pos_type == "메인포지션",
+    }

@@ -1,0 +1,89 @@
+"""
+config.py — 봇 설정값 모음
+이 파일만 수정하면 됨
+
+⚠️ 민감 정보 (토큰)는 .env 파일에 별도 저장!
+"""
+import os
+from pathlib import Path
+
+# .env 파일 로드 (있으면)
+def _load_env():
+    env_path = Path(__file__).parent / ".env"
+    if env_path.exists():
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, val = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), val.strip())
+
+_load_env()
+
+# ===== Discord 설정 =====
+# .env 파일에 DISCORD_TOKEN=xxxxx 형식으로 저장
+DISCORD_TOKEN     = os.environ.get("DISCORD_TOKEN", "")
+RESULT_CHANNEL_ID = int(os.environ.get("RESULT_CHANNEL_ID", "123456789"))  # 내전 결과 자동 전송할 채널 ID
+
+# ===== DB 설정 =====
+DB_PATH = "clan_bot.db"
+
+# ===== 레이팅 시스템 =====
+DEFAULT_RATING = 1000          # 기본 시작 점수 (등록 안 한 신규 인원)
+K_FACTOR       = 32            # ELO 변동폭
+
+# 포지션 배율 (등록 순서별 차등)
+MAIN_POSITION_MULT = 1.0   # 메인포지션 → 100%
+SUB_POSITION_MULTS = [
+    0.9,   # 서브1 → 90%
+    0.8,   # 서브2 → 80%
+    0.7,   # 서브3 → 70%
+    0.6,   # 서브4 → 60%
+]
+OFF_POSITION_MULT  = 0.75  # 등록 안 된 포지션 → 75%
+MAX_SUB_POSITIONS  = 4     # 서브포지션 최대 등록 수
+
+# 연승/연패 보정
+STREAK_BONUS_THRESHOLD = 3     # 3연승 이상 보너스
+STREAK_BONUS_AMOUNT    = 5     # 연승 보너스 점수
+STREAK_LOSS_DAMPENING  = 0.8   # 연패 시 손실 완화 배율
+
+# 기여도 보너스/패널티 (KDA + 딜점유율 기반, 최대 ±5점)
+CONTRIBUTION_MAX = 5.0
+
+# ===== 내전 업로드 누락 감지 =====
+UPLOAD_REMINDER_HOURS = 6      # 내전시작 마킹 후 N시간 내 업로드 없으면 알림
+# ===== 내전 세션 설정 =====
+SCRIM_SESSION_TIMEOUT_MIN = 15  # 세션 모집 자동 만료 시간 (분)
+
+
+# ===== 포지션 정의 =====
+VALID_POSITIONS = ["Top", "Jungle", "Middle", "Bot", "Supporter"]
+POSITION_ALIASES = {
+    # 한글
+    "탑": "Top", "정글": "Jungle", "미드": "Middle",
+    "원딜": "Bot", "봇": "Bot", "서폿": "Supporter", "서포터": "Supporter",
+    # 영문 (대소문자 무관)
+    "top": "Top", "jungle": "Jungle", "jng": "Jungle", "jg": "Jungle",
+    "mid": "Middle", "middle": "Middle",
+    "bot": "Bot", "adc": "Bot",
+    "sup": "Supporter", "supp": "Supporter", "supporter": "Supporter",
+}
+
+POSITION_EMOJI = {
+    "Top": "🛡️", "Jungle": "🌲", "Middle": "⚔️",
+    "Bot": "🏹", "Supporter": "💊"
+}
+
+POSITION_KR = {
+    "Top": "탑", "Jungle": "정글", "Middle": "미드",
+    "Bot": "원딜", "Supporter": "서폿"
+}
+
+
+def normalize_position(text: str) -> str:
+    """포지션 이름 정규화 — 한글/영문/약어를 표준 형식으로"""
+    text = text.strip()
+    if text in VALID_POSITIONS:
+        return text
+    return POSITION_ALIASES.get(text.lower(), POSITION_ALIASES.get(text, ""))
