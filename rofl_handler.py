@@ -1,27 +1,48 @@
 """
 rofl_handler.py — 롤 리플레이 파일(.rofl) 처리
 
-C# 파서(rofl_parser.exe)를 subprocess로 호출해서 JSON을 받아옴.
+C# 파서를 subprocess로 호출해서 JSON을 받아옴.
+- Linux: rofl_parser_bin/rofl_parser.dll  (dotnet 실행)
+- Windows: rofl_parser.exe (직접 실행)
 파서가 없으면 None 반환 → 봇 메인에서 대응.
 """
 
 import os
+import sys
 import json
+import shutil
 import asyncio
 import tempfile
 from typing import Optional
 
-PARSER_EXE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rofl_parser.exe")
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 파서 위치 자동 감지 (Windows .exe 우선, 없으면 Linux .dll)
+PARSER_EXE = os.path.join(_BASE_DIR, "rofl_parser.exe")           # Windows
+PARSER_DLL = os.path.join(_BASE_DIR, "rofl_parser_bin", "rofl_parser.dll")  # Linux (dotnet publish 결과)
+
+
+def _resolve_parser_command():
+    """파서 실행 방법 결정. (command_list, available)"""
+    # 1) Windows .exe (또는 Linux에 .exe가 있어도 사용 시도)
+    if os.path.isfile(PARSER_EXE):
+        return [PARSER_EXE], True
+    # 2) Linux .dll (dotnet으로 실행)
+    if os.path.isfile(PARSER_DLL) and shutil.which("dotnet"):
+        return ["dotnet", PARSER_DLL], True
+    return None, False
 
 
 def is_parser_available() -> bool:
-    return os.path.isfile(PARSER_EXE)
+    _, ok = _resolve_parser_command()
+    return ok
 
 
 async def parse_rofl_file(file_path: str, timeout: int = 30) -> Optional[dict]:
     """.rofl 파일을 C# 파서로 분석"""
-    if not is_parser_available():
-        print(f"❌ 파서 실행파일 없음: {PARSER_EXE}")
+    cmd, ok = _resolve_parser_command()
+    if not ok:
+        print(f"❌ 파서 실행파일 없음 (.exe 또는 .dll 둘 다 없음)")
         return None
 
     if not os.path.isfile(file_path):
@@ -30,7 +51,7 @@ async def parse_rofl_file(file_path: str, timeout: int = 30) -> Optional[dict]:
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            PARSER_EXE, file_path,
+            *cmd, file_path,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
