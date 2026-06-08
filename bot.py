@@ -1291,15 +1291,97 @@ async def cmd_list_summary(ctx):
 # ============================================================
 
 @bot.command(name="랭킹", aliases=["ranking", "rank"])
-async def cmd_ranking(ctx, top: int = 15):
-    """!랭킹 [숫자]"""
-    ranking = db.get_ranking(limit=top)
-    if not ranking:
-        await ctx.send("아직 등록된 클랜원이 없습니다.")
+async def cmd_ranking(ctx, *, args: str = ""):
+    """
+    !랭킹                      → 전체 랭킹 (15명)
+    !랭킹 20                   → 전체 랭킹 (20명)
+    !랭킹 미드                 → 미드 메인 랭킹
+    !랭킹 미드 전체            → 미드 메인 + 서브 랭킹
+    !랭킹 원딜 10              → 원딜 메인 10명
+    !랭킹 정글 전체 20         → 정글 가능자 20명
+    """
+    args = (args or "").strip()
+    tokens = args.split()
+
+    # 인자 파싱
+    top = 15
+    position_filter = None
+    include_subs = False
+
+    for t in tokens:
+        if t.isdigit():
+            top = max(1, min(int(t), 50))
+        elif t.lower() in ["전체", "all", "가능", "포함"]:
+            include_subs = True
+        else:
+            normalized = normalize_position(t)
+            if normalized:
+                position_filter = normalized
+            else:
+                await ctx.send(
+                    f"❌ 알 수 없는 인자: `{t}`\n"
+                    f"사용법:\n"
+                    f"  `!랭킹` (전체)\n"
+                    f"  `!랭킹 20` (전체 20명)\n"
+                    f"  `!랭킹 미드` (미드 메인만)\n"
+                    f"  `!랭킹 미드 전체` (미드 메인+서브)\n"
+                    f"  `!랭킹 원딜 10` (원딜 메인 10명)\n"
+                    f"  사용 가능: 탑/정글/미드/원딜/서폿"
+                )
+                return
+
+    # 포지션 필터 없이 "전체"만 입력하면 의미 없음 → 안내
+    if include_subs and not position_filter:
+        await ctx.send(
+            "❌ `전체` 옵션은 포지션과 함께 사용해주세요.\n"
+            "예: `!랭킹 미드 전체`"
+        )
         return
 
+    # 더 많이 가져온 후 필터링
+    fetch_limit = top * 5 if position_filter else top
+    ranking = db.get_ranking(limit=fetch_limit)
+
+    if position_filter:
+        if include_subs:
+            # 메인 + 서브 포함
+            filtered = []
+            for p in ranking:
+                if p["main_position"] == position_filter:
+                    filtered.append({**p, "_pos_label": "메인"})
+                else:
+                    for i, sp in enumerate(p["sub_positions"]):
+                        if sp.strip() == position_filter:
+                            filtered.append({**p, "_pos_label": f"서브{i+1}"})
+                            break
+            ranking = filtered[:top]
+        else:
+            ranking = [p for p in ranking if p["main_position"] == position_filter][:top]
+    else:
+        ranking = ranking[:top]
+
+    if not ranking:
+        if position_filter and include_subs:
+            msg = f"`{POSITION_KR.get(position_filter)}` 메인 또는 서브로 등록된 클랜원이 없습니다."
+        elif position_filter:
+            msg = f"`{POSITION_KR.get(position_filter)}` 메인으로 등록된 클랜원이 없습니다."
+        else:
+            msg = "아직 등록된 클랜원이 없습니다."
+        await ctx.send(msg)
+        return
+
+    title = "🏆 내전 레이팅 랭킹"
+    if position_filter:
+        emoji = POSITION_EMOJI.get(position_filter, "")
+        kr = POSITION_KR.get(position_filter)
+        title = f"🏆 {emoji} {kr} 랭킹"
+        if include_subs:
+            title += " (메인 + 서브)"
+        else:
+            title += " (메인만)"
+
     embed = discord.Embed(
-        title="🏆 내전 레이팅 랭킹",
+        title=title,
         color=0xFFAA00,
         timestamp=datetime.now()
     )
@@ -1318,8 +1400,12 @@ async def cmd_ranking(ctx, top: int = 15):
         total = p["total_games"]
         record = f"{p['wins']}승{p['losses']}패 ({p['winrate']:.0f}%)" if total else "전적 없음"
 
+        # 포지션 라벨 (전체 옵션일 때만)
+        label = p.get("_pos_label", "")
+        label_str = f" `[{label}]`" if label else ""
+
         lines.append(
-            f"{rank} {pos} **{p['riot_name']}** ⭐{p['rating']:.0f} | {record}{streak}"
+            f"{rank} {pos} **{p['riot_name']}**{label_str} ⭐{p['rating']:.0f} | {record}{streak}"
         )
 
     embed.description = "\n".join(lines)
