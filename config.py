@@ -87,3 +87,100 @@ def normalize_position(text: str) -> str:
     if text in VALID_POSITIONS:
         return text
     return POSITION_ALIASES.get(text.lower(), POSITION_ALIASES.get(text, ""))
+
+
+# ===== 게스트 시스템 =====
+GUEST_TAG = "GUEST"             # 게스트 라이엇 태그 (고정)
+GUEST_PREFIX = "게스트/"         # 게스트 닉네임 prefix
+GUEST_MAX_PER_SESSION = 2       # 게임당 최대 게스트 수
+
+# 티어별 표준 레이팅
+GUEST_TIER_RATINGS = {
+    "골드":         1000,
+    "플래티넘":     1150,
+    "에메랄드":     1250,
+    "다이아":       1400,
+    "마스터":       1600,
+    "그랜드마스터": 1700,
+    "챌린저":       1850,
+}
+
+# 티어 별칭 (한글/영문/약어 → 표준명)
+TIER_ALIASES = {
+    # 골드
+    "골드": "골드", "골": "골드", "gold": "골드",
+    # 플래티넘
+    "플래티넘": "플래티넘", "플래": "플래티넘", "플레": "플래티넘", "플": "플래티넘",
+    "platinum": "플래티넘", "plat": "플래티넘",
+    # 에메랄드
+    "에메랄드": "에메랄드", "에메": "에메랄드", "에": "에메랄드",
+    "emerald": "에메랄드",
+    # 다이아
+    "다이아": "다이아", "다이아몬드": "다이아", "다이": "다이아", "다": "다이아",
+    "diamond": "다이아", "dia": "다이아",
+    # 마스터
+    "마스터": "마스터", "마": "마스터", "master": "마스터",
+    # 그랜드마스터
+    "그랜드마스터": "그랜드마스터", "그마": "그랜드마스터", "그랜드": "그랜드마스터",
+    "grandmaster": "그랜드마스터", "gm": "그랜드마스터",
+    # 챌린저
+    "챌린저": "챌린저", "챌": "챌린저", "challenger": "챌린저",
+}
+
+# 게스트 닉네임에 표시되는 짧은 티어 (예: 게스트/미드/플)
+TIER_SHORT = {
+    "골드":         "골",
+    "플래티넘":     "플",
+    "에메랄드":     "에",
+    "다이아":       "다",
+    "마스터":       "마",
+    "그랜드마스터": "그마",
+    "챌린저":       "챌",
+}
+
+# 게스트 닉네임에 표시되는 짧은 포지션 (예: 게스트/미드/플)
+POSITION_KR_SHORT = {
+    "Top": "탑", "Jungle": "정글", "Middle": "미드",
+    "Bot": "원딜", "Supporter": "서폿"
+}
+
+
+def normalize_tier(text: str) -> str:
+    """티어 이름 정규화 — 한글/영문/약어를 표준 형식으로. 매칭 안 되면 빈 문자열"""
+    text = text.strip().lower()
+    return TIER_ALIASES.get(text, "")
+
+
+def get_guest_rating(tier: str) -> int:
+    """티어로 표준 레이팅 반환. 매칭 안 되면 0"""
+    normalized = normalize_tier(tier)
+    return GUEST_TIER_RATINGS.get(normalized, 0)
+
+
+def is_guest_name(riot_name: str) -> bool:
+    """라이엇 닉네임이 게스트인지 판별 (게스트/로 시작)"""
+    return bool(riot_name) and riot_name.startswith(GUEST_PREFIX)
+
+
+def parse_guest_input(text: str):
+    """
+    '게스트/미드/플래' → ('Middle', '플래티넘', 1150, '게스트/미드/플')
+    파싱 실패 시 (None, None, 0, '')
+    """
+    text = text.strip()
+    if not text.startswith(GUEST_PREFIX):
+        return None, None, 0, ""
+    parts = text.split("/")
+    if len(parts) != 3:
+        return None, None, 0, ""
+
+    _, pos_input, tier_input = parts
+    position = normalize_position(pos_input)
+    tier = normalize_tier(tier_input)
+    if not position or not tier:
+        return None, None, 0, ""
+
+    rating = GUEST_TIER_RATINGS.get(tier, 0)
+    # 정규화된 닉 (예: '게스트/미드/플')
+    normalized_nick = f"{GUEST_PREFIX}{POSITION_KR_SHORT[position]}/{TIER_SHORT[tier]}"
+    return position, tier, rating, normalized_nick
