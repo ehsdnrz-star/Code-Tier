@@ -597,8 +597,15 @@ async def cmd_register(ctx, *, args: str = ""):
     if not args:
         await ctx.send(
             "❌ 사용법: `!등록 닉#태그 점수 메인포지션 [서브1/서브2/서브3]`\n"
-            "예: `!등록 개프리#CODE 1300 원딜 미드/탑`"
+            "예: `!등록 개프리#CODE 1300 원딜 미드/탑`\n"
+            "**게스트 등록**: `!등록 게스트/포지션/티어`\n"
+            "예: `!등록 게스트/미드/플래`"
         )
+        return
+
+    # ===== 게스트 등록 분기 =====
+    if args.startswith("게스트/"):
+        await _register_guest(ctx, args)
         return
 
     # 닉#태그를 먼저 파싱 (공백이 닉네임에 있을 수 있음)
@@ -973,7 +980,12 @@ async def cmd_list(ctx, page: int = 1):
                     default_pct = int(SUB_POSITION_MULTS[i] * 100) if i < len(SUB_POSITION_MULTS) else 50
                     sub_parts.append(f"S{i+1}:{POSITION_KR.get(s, s)}({default_pct}%)")
         subs = " ".join(sub_parts) if sub_parts else "—"
-        link_status = "🔗" if a["linked"] else "⚪"
+        # 게스트는 🎫 표시
+        from config import is_guest_name
+        if is_guest_name(a["riot_name"]):
+            link_status = "🎫"
+        else:
+            link_status = "🔗" if a["linked"] else "⚪"
 
         # 부계정 정보
         sub_accounts = db.get_sub_accounts(a["riot_name"], a["riot_tag"])
@@ -2504,10 +2516,28 @@ async def cmd_team(ctx, *, args: str = ""):
 
     # 디스코드 닉네임 → 라이엇 닉네임 매칭
     # 1단계: 수동 매핑 먼저 확인 (영구 매핑된 사용자는 자동 매칭 안 거침)
+    from config import GUEST_TAG, is_guest_name
     discord_users = []
-    pre_matched = []  # 수동 매핑된 사용자
+    pre_matched = []  # 수동 매핑된 사용자 + 게스트
 
     for p in participants:
+        # ===== 게스트 처리 (discord_id가 'guest_' 로 시작) =====
+        if p["discord_id"].startswith("guest_") or is_guest_name(p["discord_name"]):
+            # 게스트는 discord_name이 곧 라이엇 닉
+            guest_alias = db.find_alias(p["discord_name"], GUEST_TAG)
+            if guest_alias:
+                pre_matched.append({
+                    "discord": {"discord_id": p["discord_id"], "discord_name": p["discord_name"]},
+                    "player": guest_alias,
+                    "score": 1.0,
+                    "method": "🎫 게스트"
+                })
+                continue
+            else:
+                # 게스트 등록이 사라진 경우 — 매칭 실패
+                discord_users.append({"discord_id": p["discord_id"], "discord_name": p["discord_name"]})
+                continue
+
         link = db.get_discord_link(p["discord_id"])
         if link:
             # 매핑된 alias 찾기
@@ -2603,17 +2633,38 @@ async def cmd_team(ctx, *, args: str = ""):
 
     try:
         if len(players) == 10:
-            # ===== 10명 — 1,2안 (기존) + 3안 (보너스 제외) =====
+            # ===== 10명 — 1,2안 (기존) + 3안 (1,2안과 다른 구성) =====
             # 1,2안: 점수 낮은 사람 메인 우선 보너스 적용
             results_normal = auto_balance(players, top_n=2, use_low_main_bonus=True)
-            # 3안: 보너스 제외 — 순수 배율/포지션만으로 평가
-            results_no_bonus = auto_balance(players, top_n=1, use_low_main_bonus=False)
 
-            if not results_normal or not results_no_bonus:
+            if not results_normal:
                 await ctx.send("❌ 적절한 팀 구성을 찾을 수 없습니다.")
                 return
 
-            # 3개 합치기 — 1, 2안은 기존 / 3안은 무보너스
+            # 1,2안 팀 분할을 제외 목록에 추가
+            from team_balance import get_split_key, get_red_split_key
+            exclude = set()
+            for r in results_normal[:2]:
+                exclude.add(get_split_key(r))
+                # 대칭 (blue↔red 교환)도 같은 분할이므로 추가
+                exclude.add(get_red_split_key(r))
+
+            # 3안: 보너스 제외 + 1,2안과 다른 팀 구성
+            results_no_bonus = auto_balance(
+                players, top_n=1, use_low_main_bonus=False, exclude_splits=exclude
+            )
+
+            # 만약 무보너스 알고리즘으로 다른 게 안 나오면, 보너스 모드로 다음 후보 시도
+            if not results_no_bonus:
+                results_no_bonus = auto_balance(
+                    players, top_n=1, use_low_main_bonus=True, exclude_splits=exclude
+                )
+
+            # 그래도 못 찾으면 기존 동작 (어쩔 수 없음)
+            if not results_no_bonus:
+                results_no_bonus = auto_balance(players, top_n=1, use_low_main_bonus=False)
+
+            # 3개 합치기 — 1, 2안은 기존 / 3안은 무보너스 (혹은 다른 조합)
             all_three = results_normal[:2] + results_no_bonus[:1]
 
             # DB 저장 (팀선택 시 사용)
@@ -2622,13 +2673,13 @@ async def cmd_team(ctx, *, args: str = ""):
             await ctx.send(
                 f"⚖️ **`{session_code}` 자동 팀 구성 — 3개 후보**\n"
                 f"`#1` `#2` 안: 낮은 점수자 메인 우선 알고리즘 적용\n"
-                f"`#3` 안: 순수 배율 우선 (보너스 제외)\n"
+                f"`#3` 안: 1·2안과 다른 팀 구성 (대안 제시)\n"
                 f"👇 아래 버튼으로 선택하세요."
             )
 
             for idx, result in enumerate(all_three, 1):
                 # 3안 표시는 살짝 다르게
-                label = f"#{idx}안" + (" (보너스 제외)" if idx == 3 else "")
+                label = f"#{idx}안" + (" (대안)" if idx == 3 else "")
                 embed = build_balance_embed(result, idx, session_code, 3, label=label)
                 await ctx.send(embed=embed)
 
@@ -3201,6 +3252,130 @@ class TeamSelectView(discord.ui.View):
 
         embed.set_footer(text="내전 후 !리플레이등록 으로 결과를 등록해주세요")
         return embed
+
+
+async def _register_guest(ctx, args: str):
+    """
+    게스트 등록 처리.
+    args 예: '게스트/미드/플래'
+    → '게스트/미드/플#GUEST' 로 등록 (포지션=Middle, 레이팅=1150)
+    """
+    from config import parse_guest_input, GUEST_TAG, GUEST_TIER_RATINGS
+
+    position, tier, rating, normalized_nick = parse_guest_input(args)
+    if not position:
+        valid_tiers = ", ".join(GUEST_TIER_RATINGS.keys())
+        await ctx.send(
+            f"❌ 형식: `!등록 게스트/포지션/티어`\n"
+            f"예: `!등록 게스트/미드/플래`\n"
+            f"사용 가능 포지션: 탑/정글/미드/원딜/서폿\n"
+            f"사용 가능 티어: {valid_tiers}"
+        )
+        return
+
+    # 중복 체크
+    existing = db.find_alias(normalized_nick, GUEST_TAG)
+    if existing:
+        await ctx.send(
+            f"⚠️ 이미 등록된 게스트입니다: `{normalized_nick}#{GUEST_TAG}` "
+            f"⭐{existing['initial_rating']:.0f} | {POSITION_KR.get(existing['main_position'])}"
+        )
+        return
+
+    # 등록
+    success = db.register_alias(
+        normalized_nick, GUEST_TAG, rating, position, ["", "", "", ""]
+    )
+
+    if success:
+        emoji = POSITION_EMOJI.get(position, "")
+        await ctx.send(
+            f"🎫 게스트 등록 완료\n"
+            f"닉네임: `{normalized_nick}#{GUEST_TAG}`\n"
+            f"포지션: {emoji} {POSITION_KR.get(position)}\n"
+            f"티어: **{tier}** (⭐{rating}점)\n"
+            f"\n_`!게스트추가 #세션코드 게스트/포지션/티어` 로 내전에 추가 가능_"
+        )
+    else:
+        await ctx.send("❌ 게스트 등록 실패")
+
+
+@bot.command(name="게스트추가", aliases=["addguest", "guest"])
+@staff_only()
+async def cmd_add_guest(ctx, session_code_arg: str = None, *, guest_arg: str = ""):
+    """
+    !게스트추가 #세션코드 게스트/포지션/티어
+    → 사전 등록된 게스트를 세션에 추가 (게임당 최대 2명)
+    """
+    from config import parse_guest_input, GUEST_TAG, GUEST_MAX_PER_SESSION, is_guest_name
+
+    if not session_code_arg or not guest_arg.strip():
+        await ctx.send(
+            "❌ 사용법: `!게스트추가 #세션코드 게스트/포지션/티어`\n"
+            "예: `!게스트추가 #260608-01 게스트/미드/플래`"
+        )
+        return
+
+    session_code = session_code_arg.strip("#").strip()
+    session = db.get_scrim_session(session_code)
+    if not session:
+        await ctx.send(f"❌ 세션을 찾을 수 없습니다: `{session_code}`")
+        return
+
+    if session.get("status") == "finalized":
+        await ctx.send(f"⚠️ `{session_code}` 는 이미 마감된 세션입니다.")
+        return
+
+    # 게스트 파싱
+    position, tier, rating, normalized_nick = parse_guest_input(guest_arg.strip())
+    if not position:
+        await ctx.send(
+            f"❌ 형식이 잘못되었습니다. 예: `!게스트추가 #{session_code} 게스트/미드/플래`"
+        )
+        return
+
+    # 등록된 게스트인지 확인
+    alias = db.find_alias(normalized_nick, GUEST_TAG)
+    if not alias:
+        await ctx.send(
+            f"❌ `{normalized_nick}#{GUEST_TAG}` 가 등록되어 있지 않습니다.\n"
+            f"먼저 `!등록 {guest_arg.strip()}` 으로 게스트를 등록해주세요."
+        )
+        return
+
+    # 게스트 수 제한 체크
+    participants = db.get_scrim_participants(session_code)
+    guest_count = sum(1 for p in participants if is_guest_name(p["discord_name"]))
+    if guest_count >= GUEST_MAX_PER_SESSION:
+        await ctx.send(
+            f"❌ 게스트는 게임당 최대 **{GUEST_MAX_PER_SESSION}명**까지만 가능합니다.\n"
+            f"현재 게스트: {guest_count}명"
+        )
+        return
+
+    # 게스트 추가 — 동일 닉이 여러 명 가능하도록 unique discord_id 생성
+    import time
+    safe_nick = normalized_nick.replace("/", "_")
+    guest_discord_id = f"guest_{safe_nick}_{int(time.time() * 1000)}"
+
+    result = db.add_scrim_participant(
+        session_code=session_code,
+        discord_id=guest_discord_id,
+        discord_name=normalized_nick  # 표시용 — 게스트/미드/플 형식
+    )
+
+    if result["success"]:
+        emoji = POSITION_EMOJI.get(position, "")
+        await ctx.send(
+            f"🎫 **게스트 추가** ({result['current_count']}/{result['max_players']})\n"
+            f"`{normalized_nick}#{GUEST_TAG}` {emoji} {POSITION_KR.get(position)} | {tier} ⭐{rating}"
+        )
+
+        # 정원 다 차면 자동 마감
+        if result.get("is_full"):
+            await finalize_scrim_session(ctx.channel, session_code)
+    else:
+        await ctx.send(f"❌ 추가 실패: {result.get('reason', '알 수 없는 오류')}")
 
 
 @bot.command(name="부계정", aliases=["부계정추가", "addsub", "subaccount"])

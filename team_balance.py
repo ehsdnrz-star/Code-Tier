@@ -195,14 +195,18 @@ def evaluate_team_split(blue_players: List[dict], red_players: List[dict],
 
 
 def auto_balance(players: List[dict], top_n: int = 3,
-                 use_low_main_bonus: bool = True) -> List[dict]:
+                 use_low_main_bonus: bool = True,
+                 exclude_splits: Optional[set] = None) -> List[dict]:
     """
     10명을 받아 최적 5:5 조합 top_n개 반환
     use_low_main_bonus: 점수 낮은 사람 메인 우선 알고리즘 적용 여부
+    exclude_splits: 제외할 팀 분할들 (frozenset of riot_name)
+                    이미 1,2안에서 사용된 팀 분할을 제외하고 다른 조합 찾을 때 사용
     """
     if len(players) != 10:
         raise ValueError(f"정확히 10명이 필요합니다. (입력: {len(players)}명)")
 
+    exclude_splits = exclude_splits or set()
     indices = list(range(10))
     results = []
     seen_splits = set()
@@ -217,6 +221,12 @@ def auto_balance(players: List[dict], top_n: int = 3,
         seen_splits.add(blue_set)
         seen_splits.add(red_set)
 
+        # 제외 목록 체크 (이름 기반)
+        blue_names = frozenset(players[i]["riot_name"] for i in blue_idx)
+        red_names = frozenset(players[i]["riot_name"] for i in red_set)
+        if blue_names in exclude_splits or red_names in exclude_splits:
+            continue
+
         blue_team = [players[i] for i in blue_idx]
         red_team  = [players[i] for i in red_set]
 
@@ -227,6 +237,28 @@ def auto_balance(players: List[dict], top_n: int = 3,
     # 종합 점수 높은 순으로 정렬
     results.sort(key=lambda x: x["total_score"], reverse=True)
     return results[:top_n]
+
+
+def get_split_key(result: dict) -> frozenset:
+    """팀 분할의 고유 키 (blue 팀 이름 set). 1,2안과 3안 비교용"""
+    blue = result.get("blue", {})
+    assignment = blue.get("assignment", {}) if isinstance(blue, dict) else {}
+    names = []
+    for pos, p in assignment.items():
+        if p and isinstance(p, dict):
+            names.append(p.get("riot_name", ""))
+    return frozenset(names)
+
+
+def get_red_split_key(result: dict) -> frozenset:
+    """red 팀 분할 키 (대칭 검사용)"""
+    red = result.get("red", {})
+    assignment = red.get("assignment", {}) if isinstance(red, dict) else {}
+    names = []
+    for pos, p in assignment.items():
+        if p and isinstance(p, dict):
+            names.append(p.get("riot_name", ""))
+    return frozenset(names)
 
 
 def split_20_to_two_balanced_games(players: List[dict]):
