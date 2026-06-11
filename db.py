@@ -816,7 +816,7 @@ def save_rating_history(puu_id: str, match_id: str, rating_before: float,
 # ============================================================
 
 def get_ranking(limit: int = 15) -> List[dict]:
-    """레이팅 기준 랭킹 (player_aliases에 등록된 본계정만)"""
+    """레이팅 기준 랭킹 (player_aliases에 등록된 본계정만 — 부계정/게스트 제외)"""
     conn = get_conn()
     c = conn.cursor()
     rows = c.execute("""
@@ -827,6 +827,8 @@ def get_ranking(limit: int = 15) -> List[dict]:
         FROM player_aliases a
         LEFT JOIN players p ON a.puu_id = p.puu_id
         WHERE a.parent_riot_name IS NULL    -- 부계정 제외
+          AND a.riot_tag != 'GUEST'         -- 게스트 제외
+          AND a.riot_name NOT LIKE '게스트/%'
         ORDER BY rating DESC
         LIMIT ?
     """, (limit,)).fetchall()
