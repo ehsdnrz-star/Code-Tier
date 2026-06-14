@@ -18,7 +18,7 @@ from config import (
 
 def expected_score(rating_a: float, rating_b: float) -> float:
     """ELO 예상 승률"""
-    return 1 / (1 + 10 ** ((rating_b - rating_a) / 400))
+    return 1 / (1 + 10 ** ((rating_b - rating_a) / 600))
 
 
 def calc_position_multiplier(played_position: str, main_position: str,
