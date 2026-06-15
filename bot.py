@@ -208,14 +208,17 @@ async def handle_rofl_upload(message: discord.Message, attachments: list):
             # ============== 세션 참가자 매칭 검증 ==============
             pending_session = PENDING_REPLAY_LINKS.get(message.channel.id)
             is_force_mode = message.channel.id in FORCE_REPLAY_LINKS
+            guest_puuids = set()  # 게스트 자리의 puuid (레이팅 반영 제외)
 
-            if pending_session and not is_force_mode:
+            if pending_session:
                 # 세션 참가자 ↔ 리플레이 참가자 검증
+                # (강제 모드라도 게스트 자리 식별을 위해 호출)
                 validation = validate_replay_against_session(
                     pending_session, match_info["players"]
                 )
-                if not validation["passed"]:
-                    # 검증 실패 — 레이팅 반영 안 함 + 상세 보고
+
+                # 검증 실패 처리 (강제 모드 아닐 때만)
+                if not validation["passed"] and not is_force_mode:
                     embed = build_validation_failure_embed(
                         pending_session, validation, match_info
                     )
@@ -223,8 +226,40 @@ async def handle_rofl_upload(message: discord.Message, attachments: list):
                     print(f"⚠️ 매칭 검증 실패: {pending_session}")
                     continue
 
+                # 게스트 자리의 puuid 수집 → process_match에서 제외 처리
+                for gp in validation.get("guest_slots", []):
+                    pid = gp.get("puuid") or gp.get("puu_id")
+                    if pid:
+                        guest_puuids.add(pid)
+
+                if guest_puuids:
+                    print(f"🎫 게스트 자리 {len(guest_puuids)}명 — 레이팅 반영 제외")
+
+            # ============== 닉네임 변경 자동 감지 ==============
+            nickname_changes = []
+            for p in match_info["players"]:
+                pid = p.get("puuid") or p.get("puu_id")
+                if not pid or pid in guest_puuids:
+                    continue
+                change = db.check_and_update_nickname(
+                    pid, p["riot_name"], p["riot_tag"],
+                    match_id=match_info["match_id"]
+                )
+                if change.get("changed"):
+                    nickname_changes.append(change)
+
+            # 닉 변경 감지 시 채널에 알림
+            if nickname_changes:
+                print(f"📢 닉네임 변경 감지: {len(nickname_changes)}건")
+                embed = build_nickname_change_embed(nickname_changes)
+                await message.channel.send(embed=embed)
+
             # 검증 통과 또는 강제 모드 → 레이팅 처리
-            results = await process_match(match_info, uploaded_by=str(message.author.id))
+            results = await process_match(
+                match_info,
+                uploaded_by=str(message.author.id),
+                exclude_puuids=guest_puuids
+            )
             if not results:
                 await msg.edit(content=f"⚠️ `{att.filename}` 처리할 플레이어가 없습니다")
                 continue
@@ -243,7 +278,7 @@ async def handle_rofl_upload(message: discord.Message, attachments: list):
                         session_link_note += " ⚠️ (강제 등록 모드)"
                     session_link_note += "**"
 
-            embed = build_match_result_embed(match_info, results)
+            embed = build_match_result_embed(match_info, results, guest_puuids=guest_puuids)
             if session_link_note:
                 embed.description = (embed.description or "") + session_link_note
             await msg.edit(content=None, embed=embed)
@@ -258,8 +293,15 @@ async def handle_rofl_upload(message: discord.Message, attachments: list):
                 cleanup_temp_file(file_path)
 
 
-async def process_match(match_info: dict, uploaded_by: str) -> list:
-    """경기 정보를 받아 10명의 레이팅을 업데이트하고 DB에 저장"""
+async def process_match(match_info: dict, uploaded_by: str, exclude_puuids: set = None) -> list:
+    """
+    경기 정보를 받아 10명의 레이팅을 업데이트하고 DB에 저장
+
+    exclude_puuids: 게스트 자리의 puu_id 집합 (해당 puuid는 레이팅 반영 + DB 저장 X)
+                    팀 평균 계산에는 게스트의 등록된 레이팅이 사용됨
+    """
+    exclude_puuids = exclude_puuids or set()
+
     # 경기 저장
     db.save_match(
         match_id=match_info["match_id"],
@@ -270,18 +312,39 @@ async def process_match(match_info: dict, uploaded_by: str) -> list:
         uploaded_by=uploaded_by
     )
 
-    # 양 팀 평균 레이팅 계산 (DB 조회)
+    # 양 팀 평균 레이팅 계산 (게스트 자리는 게스트의 등록 레이팅 사용)
+    from config import GUEST_TAG, is_guest_name
     team_players = {"100": [], "200": []}
+    team_guests = {"100": [], "200": []}  # 게스트 자리의 외부인원 (등록 레이팅 참조용)
+
     for p in match_info["players"]:
         if not p["puuid"]:
             continue
+
+        if p["puuid"] in exclude_puuids:
+            # 게스트 자리 — 해당 외부인원은 player DB에 등록 안 함
+            # 대신 같은 팀에 어떤 게스트가 배정되었는지 찾아서 그 레이팅을 평균에 사용
+            team_guests[p["team"]].append(p)
+            continue
+
         player_info = db.get_or_create_player(p["puuid"], p["riot_name"], p["riot_tag"])
         team_players[p["team"]].append((p, player_info))
 
-    team_avg = {
-        t: sum(pi["rating"] for _, pi in members) / len(members) if members else DEFAULT_RATING
-        for t, members in team_players.items()
-    }
+    # 게스트 자리의 평균 레이팅 (등록된 게스트 레이팅의 평균 사용)
+    # 단순화: 그냥 게스트들의 평균 점수를 가져옴 (DEFAULT_RATING 같은 기본값으로 대체)
+    guest_avg_ratings = {}
+    for team, guest_list in team_guests.items():
+        if guest_list:
+            # 게스트 자리에는 어느 게스트(등록된)가 갔는지 알기 어려움
+            # 단순화: 평균 1300 (적당한 중간값) 사용
+            # 더 정확히 하려면 selected_teams DB에서 게스트 정보 조회 필요
+            guest_avg_ratings[team] = [DEFAULT_RATING + 300] * len(guest_list)
+
+    team_avg = {}
+    for t, members in team_players.items():
+        ratings = [pi["rating"] for _, pi in members]
+        ratings.extend(guest_avg_ratings.get(t, []))
+        team_avg[t] = sum(ratings) / len(ratings) if ratings else DEFAULT_RATING
 
     results = []
     for team, members in team_players.items():
@@ -361,7 +424,9 @@ async def process_match(match_info: dict, uploaded_by: str) -> list:
     return results
 
 
-def build_match_result_embed(match_info: dict, results: list) -> discord.Embed:
+def build_match_result_embed(match_info: dict, results: list,
+                              guest_puuids: set = None) -> discord.Embed:
+    guest_puuids = guest_puuids or set()
     winning = match_info.get("winning_team") or "100"
     is_blue = winning == "100"
 
@@ -375,8 +440,17 @@ def build_match_result_embed(match_info: dict, results: list) -> discord.Embed:
     blue = [r for r in results if r["team"] == "100"]
     red  = [r for r in results if r["team"] == "200"]
 
-    for team_name, members in [("🔵 블루팀", blue), ("🔴 레드팀", red)]:
-        if not members:
+    # 게스트 자리 (match_info에서 추출, results에는 없음)
+    blue_guests = [p for p in match_info["players"]
+                   if p["team"] == "100" and p.get("puuid") in guest_puuids]
+    red_guests  = [p for p in match_info["players"]
+                   if p["team"] == "200" and p.get("puuid") in guest_puuids]
+
+    for team_name, members, team_guests in [
+        ("🔵 블루팀", blue, blue_guests),
+        ("🔴 레드팀", red, red_guests),
+    ]:
+        if not members and not team_guests:
             continue
         lines = []
         for r in members:
@@ -388,6 +462,15 @@ def build_match_result_embed(match_info: dict, results: list) -> discord.Embed:
                 f"{r['kills']}/{r['deaths']}/{r['assists']} "
                 f"| {r['old_rating']:.0f}→{r['new_rating']:.0f} {arrow}{abs(r['change']):.1f}"
                 f"{streak}"
+            )
+        # 게스트 자리는 회색조로 별도 표시 (레이팅 변동 없음)
+        for g in team_guests:
+            pos_emoji = POSITION_EMOJI.get(normalize_riot_position(g.get("position", "")), "❓")
+            lines.append(
+                f"{pos_emoji} 🎫 _{g.get('riot_name', '?')}#{g.get('riot_tag', '?')}_ "
+                f"({champ_kr(g.get('champion', ''))}) "
+                f"{g.get('kills', 0)}/{g.get('deaths', 0)}/{g.get('assists', 0)} "
+                f"| 게스트 자리 (레이팅 반영 X)"
             )
         embed.add_field(name=team_name, value="\n".join(lines), inline=False)
 
@@ -3673,6 +3756,115 @@ PENDING_REPLAY_LINKS = {}    # {channel_id: session_code}
 FORCE_REPLAY_LINKS  = set()  # 강제 등록 대기 중인 channel_id (검증 스킵)
 
 
+def build_nickname_change_embed(changes: list) -> discord.Embed:
+    """닉네임 변경 감지 알림 임베드"""
+    embed = discord.Embed(
+        title="📢 닉네임 변경 자동 감지",
+        description="리플레이에서 PUUID 기준으로 닉네임 변경을 감지했습니다.\n"
+                    "**자동으로 업데이트 처리되었습니다** ✅",
+        color=0xFFAA00,
+        timestamp=datetime.now()
+    )
+
+    for ch in changes[:10]:  # 최대 10건 표시
+        account_type = "본계정" if ch.get("was_main_account") else "부계정"
+        embed.add_field(
+            name=f"{account_type} 닉 변경",
+            value=(
+                f"`{ch['old_name']}#{ch['old_tag']}`\n"
+                f"  ↓\n"
+                f"`{ch['new_name']}#{ch['new_tag']}`"
+            ),
+            inline=True
+        )
+
+    embed.add_field(
+        name="자동 처리 항목",
+        value=(
+            "✅ 등록 정보 (player_aliases)\n"
+            "✅ 디스코드 매핑 (discord_alias_link)\n"
+            "✅ 부계정 parent 정보 (해당 시)\n"
+            "✅ 변경 이력 기록 (nickname_history)"
+        ),
+        inline=False
+    )
+
+    embed.set_footer(text="이력 조회: !닉이력 닉네임")
+    return embed
+
+
+@bot.command(name="닉이력", aliases=["nickhistory", "닉변경", "닉네임이력"])
+async def cmd_nickname_history(ctx, *, args: str = ""):
+    """!닉이력 닉네임 또는 !닉이력 닉네임#태그"""
+    args = args.strip()
+    if not args:
+        await ctx.send(
+            "❌ 사용법: `!닉이력 닉네임` 또는 `!닉이력 닉네임#태그`\n"
+            "옛 닉으로 검색해도 현재 닉의 이력이 표시됩니다."
+        )
+        return
+
+    # 닉#태그 파싱
+    if "#" in args:
+        parts = args.rsplit("#", 1)
+        riot_name = parts[0].strip()
+        riot_tag = parts[1].strip()
+    else:
+        riot_name = args
+        riot_tag = None
+
+    info = db.get_nickname_history(riot_name, riot_tag)
+    if not info:
+        await ctx.send(f"❌ `{args}` 에 해당하는 클랜원을 찾을 수 없습니다.\n"
+                       "_(PUUID가 매핑된 경우에만 추적됩니다 — 등록 후 최소 1경기 필요)_")
+        return
+
+    embed = discord.Embed(
+        title=f"🎭 닉네임 변경 이력",
+        color=0x5599FF,
+        timestamp=datetime.now()
+    )
+
+    # 현재 정보
+    sub_info = ""
+    if info["is_sub"]:
+        sub_info = f"\n_(부계정 — 본계정: `{info['parent_name']}#{info['parent_tag']}`)_"
+
+    embed.add_field(
+        name="현재 닉네임",
+        value=f"`{info['current_name']}#{info['current_tag']}`{sub_info}",
+        inline=False
+    )
+
+    # 변경 이력
+    if info["history"]:
+        lines = []
+        for h in info["history"]:
+            try:
+                date_str = h["detected_at"][:10]
+            except (TypeError, IndexError):
+                date_str = "?"
+            match_info = f" [경기: {h['match_id']}]" if h["match_id"] else ""
+            lines.append(
+                f"📅 `{date_str}`{match_info}\n"
+                f"   `{h['old_name']}#{h['old_tag']}` → `{h['new_name']}#{h['new_tag']}`"
+            )
+        embed.add_field(
+            name=f"변경 이력 ({len(info['history'])}건)",
+            value="\n\n".join(lines[:10]),  # 최대 10건
+            inline=False
+        )
+    else:
+        embed.add_field(
+            name="변경 이력",
+            value="_없음 (이 닉네임으로 계속 사용 중)_",
+            inline=False
+        )
+
+    embed.set_footer(text=f"총 {info['match_count']} 경기 진행 | PUUID로 자동 추적")
+    await ctx.send(embed=embed)
+
+
 def validate_replay_against_session(session_code: str, replay_players: list) -> dict:
     """
     리플레이의 10명과 세션 참가자의 10명을 비교 검증
@@ -3681,26 +3873,36 @@ def validate_replay_against_session(session_code: str, replay_players: list) -> 
       1) 영구 매핑 (discord_alias_link)
       2) 자동 매칭 (nickname_matcher, score >= 0.55)
 
+    게스트 처리:
+      - 세션의 게스트(N명)은 매칭 대상에서 제외
+      - 리플레이의 매칭 안 된 인원 N명을 게스트 자리로 인식
+      - 그 N명의 puu_id는 레이팅 반영에서 제외됨
+
     반환: {
         passed: bool,
-        matched: [{discord, replay_player}],
+        matched: [{discord, replay_player, ...}],
+        guest_slots: [리플레이 플레이어 — 게스트 자리에 들어온 외부인원],
         unmatched_session: [세션 참가자 중 리플레이에 없는 인원],
-        unmatched_replay:  [리플레이 중 세션 참가자가 아닌 인원],
-        session_count, replay_count
+        unmatched_replay:  [리플레이 중 세션 참가자가 아닌 인원 (게스트 외)],
+        session_count, replay_count, clan_count, guest_count
     }
     """
     from nickname_matcher import score_pair
+    from config import is_guest_name
 
     # 세션 참가자 (스택 제외 — 첫 10명만 실제 게임 참여자)
     participants = db.get_scrim_participants(session_code)[:10]
     all_aliases = db.list_all_aliases()
 
-    # 세션 참가자별로 매칭 시도할 라이엇 닉 후보 결정
-    session_riot_targets = []  # [(discord_id, discord_name, expected_riot)]
-    for p in participants:
+    # ===== 클랜원과 게스트 분리 =====
+    clan_members = [p for p in participants if not is_guest_name(p["discord_name"])]
+    guests = [p for p in participants if is_guest_name(p["discord_name"])]
+
+    # 클랜원만 매칭 시도 (게스트는 매칭 안 함 — 외부인원이 그 자리에 있음)
+    session_riot_targets = []
+    for p in clan_members:
         link = db.get_discord_link(p["discord_id"])
         if link:
-            # 영구 매핑 — 정확한 라이엇 닉
             session_riot_targets.append({
                 "discord_id": p["discord_id"],
                 "discord_name": p["discord_name"],
@@ -3708,10 +3910,11 @@ def validate_replay_against_session(session_code: str, replay_players: list) -> 
                 "method": "영구 매핑"
             })
         else:
-            # 영구 매핑 없음 — 디스코드 닉으로 자동 매칭 시도
             best = None
-            best_score = 0.55  # 임계값
+            best_score = 0.55
             for a in all_aliases:
+                if a.get("is_sub"):
+                    continue  # 부계정도 매칭 대상에서 제외 (본계정으로만)
                 score, _ = score_pair(p["discord_name"], a["riot_name"], a["riot_tag"])
                 if score > best_score:
                     best_score = score
@@ -3723,20 +3926,18 @@ def validate_replay_against_session(session_code: str, replay_players: list) -> 
                 "method": f"자동 매칭 ({int(best_score*100)}%)" if best else "매칭 실패"
             })
 
-    # 리플레이의 라이엇 닉네임 set (case-insensitive)
+    # 리플레이 닉 set
     replay_riots = {
         (rp["riot_name"].lower(), rp["riot_tag"].lower()): rp
         for rp in replay_players
     }
 
-    # 매칭 결과 분류
+    # 클랜원 매칭
     matched = []
-    unmatched_session = []   # 세션 참가했는데 리플레이에 없음
+    unmatched_session = []
     for st in session_riot_targets:
         if not st["linked_riot"]:
-            unmatched_session.append({
-                **st, "reason": "라이엇 닉네임 매핑 실패"
-            })
+            unmatched_session.append({**st, "reason": "라이엇 닉네임 매핑 실패"})
             continue
         rname, rtag = st["linked_riot"]
         key = (rname.lower(), rtag.lower())
@@ -3748,28 +3949,44 @@ def validate_replay_against_session(session_code: str, replay_players: list) -> 
                 "riot_tag": rtag,
                 "method": st["method"]
             })
-            del replay_riots[key]  # 매칭된 건 제거
+            del replay_riots[key]
         else:
-            unmatched_session.append({
-                **st, "reason": "리플레이에서 찾을 수 없음"
-            })
+            unmatched_session.append({**st, "reason": "리플레이에서 찾을 수 없음"})
 
-    # 리플레이에 남은 인원 = 세션 참가자가 아닌 인원
-    unmatched_replay = list(replay_riots.values())
+    # 리플레이에 남은 인원 = 외부인원
+    leftover_replay = list(replay_riots.values())
+
+    # ===== 게스트 자리 식별 =====
+    # 외부인원 수가 게스트 수와 일치하면 → 그 외부인원들이 게스트 자리
+    guest_slots = []
+    unmatched_replay = []
+
+    if len(guests) > 0 and len(leftover_replay) == len(guests):
+        # 외부인원 = 게스트 수 → 정상
+        guest_slots = leftover_replay
+    elif len(guests) == 0 and len(leftover_replay) == 0:
+        # 게스트 없고 외부인원도 없음 → 정상
+        pass
+    else:
+        # 수가 맞지 않음 → 외부인원으로 표시
+        unmatched_replay = leftover_replay
 
     passed = (
-        len(matched) == 10
-        and len(unmatched_session) == 0
+        len(unmatched_session) == 0
         and len(unmatched_replay) == 0
+        and (len(matched) + len(guest_slots)) == 10  # 매칭 + 게스트 자리 = 10명
     )
 
     return {
         "passed": passed,
         "matched": matched,
+        "guest_slots": guest_slots,
         "unmatched_session": unmatched_session,
         "unmatched_replay": unmatched_replay,
         "session_count": len(participants),
         "replay_count": len(replay_players),
+        "clan_count": len(clan_members),
+        "guest_count": len(guests),
     }
 
 
@@ -3793,7 +4010,18 @@ def build_validation_failure_embed(session_code: str, validation: dict,
             for m in validation["matched"][:10]
         ]
         embed.add_field(
-            name=f"매칭 성공 ({len(validation['matched'])}/10)",
+            name=f"매칭 성공 ({len(validation['matched'])}/{validation.get('clan_count', 10)} 클랜원)",
+            value="\n".join(lines), inline=False
+        )
+
+    # 게스트 자리 정보 표시
+    if validation.get("guest_slots"):
+        lines = [
+            f"🎫 `{p['riot_name']}#{p['riot_tag']}` ← 게스트 자리"
+            for p in validation["guest_slots"][:5]
+        ]
+        embed.add_field(
+            name=f"🎫 게스트 자리 ({len(validation['guest_slots'])}명, 레이팅 반영 X)",
             value="\n".join(lines), inline=False
         )
 

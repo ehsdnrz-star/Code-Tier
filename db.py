@@ -192,6 +192,22 @@ def init_db():
         )
     """)
 
+    # ===== 닉네임 변경 이력 (PUUID 기반 자동 추적) =====
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS nickname_history (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            puu_id          TEXT NOT NULL,
+            old_riot_name   TEXT NOT NULL,
+            old_riot_tag    TEXT NOT NULL,
+            new_riot_name   TEXT NOT NULL,
+            new_riot_tag    TEXT NOT NULL,
+            detected_at     TEXT NOT NULL,
+            detected_match  TEXT,
+            FOREIGN KEY (puu_id) REFERENCES players(puu_id)
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_nickname_history_puu ON nickname_history(puu_id)")
+
     # ===== 마이그레이션 (기존 DB의 컬럼 누락 보완) =====
     # matches 테이블에 session_code 컬럼이 없으면 추가
     try:
@@ -2092,5 +2108,196 @@ def merge_aliases(keep_name: str, keep_tag: str,
     except Exception as e:
         conn.rollback()
         return {"success": False, "error": str(e)}
+    finally:
+        conn.close()
+
+
+# ===================================================================
+# 닉네임 변경 자동 추적 (PUUID 기반)
+# ===================================================================
+
+def check_and_update_nickname(puu_id: str, new_name: str, new_tag: str,
+                               match_id: str = None) -> dict:
+    """
+    PUUID 기반 닉네임 변경 감지 + 자동 업데이트
+    
+    리플레이의 플레이어 정보로 호출하면:
+    - 같은 PUUID의 alias가 있고
+    - 닉이 다르면
+    - player_aliases / discord_alias_link / 부계정 parent 모두 자동 업데이트
+    - nickname_history에 변경 기록
+    
+    반환:
+        {changed: True, puu_id, old_name, old_tag, new_name, new_tag, was_main_account}
+        {changed: False}
+    """
+    if not puu_id:
+        return {"changed": False}
+    
+    conn = get_conn()
+    c = conn.cursor()
+    try:
+        # PUUID로 alias 조회
+        row = c.execute("""
+            SELECT riot_name, riot_tag, parent_riot_name
+            FROM player_aliases
+            WHERE puu_id = ?
+        """, (puu_id,)).fetchone()
+        
+        if not row:
+            return {"changed": False}
+        
+        old_name, old_tag, parent_name = row[0], row[1], row[2]
+        is_sub = parent_name is not None
+        
+        # 동일하면 변경 없음 (case-insensitive)
+        if old_name.lower() == new_name.lower() and old_tag.lower() == new_tag.lower():
+            return {"changed": False}
+        
+        # ===== 변경 감지 — 자동 업데이트 =====
+        now = datetime.now().isoformat()
+        
+        # 1. 자신의 player_aliases 업데이트
+        c.execute("""
+            UPDATE player_aliases
+            SET riot_name = ?, riot_tag = ?
+            WHERE puu_id = ?
+        """, (new_name, new_tag, puu_id))
+        
+        # 2. 본계정이면 → 자신을 parent로 가진 부계정들의 parent 정보도 업데이트
+        if not is_sub:
+            c.execute("""
+                UPDATE player_aliases
+                SET parent_riot_name = ?, parent_riot_tag = ?
+                WHERE parent_riot_name = ? AND parent_riot_tag = ?
+            """, (new_name, new_tag, old_name, old_tag))
+        
+        # 3. discord_alias_link 업데이트 (디스코드 매핑)
+        c.execute("""
+            UPDATE discord_alias_link
+            SET riot_name = ?, riot_tag = ?
+            WHERE riot_name = ? AND riot_tag = ?
+        """, (new_name, new_tag, old_name, old_tag))
+        
+        # 4. 히스토리 기록
+        c.execute("""
+            INSERT INTO nickname_history
+            (puu_id, old_riot_name, old_riot_tag, new_riot_name, new_riot_tag,
+             detected_at, detected_match)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (puu_id, old_name, old_tag, new_name, new_tag, now, match_id))
+        
+        conn.commit()
+        
+        return {
+            "changed": True,
+            "puu_id": puu_id,
+            "old_name": old_name, "old_tag": old_tag,
+            "new_name": new_name, "new_tag": new_tag,
+            "was_main_account": not is_sub,
+            "detected_at": now,
+            "match_id": match_id
+        }
+    except Exception as e:
+        conn.rollback()
+        return {"changed": False, "error": str(e)}
+    finally:
+        conn.close()
+
+
+def get_nickname_history(riot_name: str, riot_tag: str = None) -> Optional[dict]:
+    """
+    닉네임 변경 이력 조회 — 현재 닉 또는 옛 닉 모두 검색 가능
+    
+    반환:
+        {
+            puu_id, current_name, current_tag, is_sub, parent_info,
+            history: [{old_name, old_tag, new_name, new_tag, detected_at, match_id}, ...]
+        }
+        없으면 None
+    """
+    conn = get_conn()
+    c = conn.cursor()
+    try:
+        # 1) 현재 alias에서 찾기 (case-insensitive)
+        if riot_tag:
+            row = c.execute("""
+                SELECT puu_id, riot_name, riot_tag, parent_riot_name, parent_riot_tag
+                FROM player_aliases
+                WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
+                LIMIT 1
+            """, (riot_name, riot_tag)).fetchone()
+        else:
+            row = c.execute("""
+                SELECT puu_id, riot_name, riot_tag, parent_riot_name, parent_riot_tag
+                FROM player_aliases
+                WHERE LOWER(riot_name) = LOWER(?)
+                LIMIT 1
+            """, (riot_name,)).fetchone()
+        
+        if row and row[0]:  # PUUID 있어야 추적 가능
+            puu_id = row[0]
+            current_name, current_tag = row[1], row[2]
+            parent_name, parent_tag = row[3], row[4]
+        else:
+            # 2) 히스토리에서 찾기 (옛 닉)
+            if riot_tag:
+                row = c.execute("""
+                    SELECT puu_id FROM nickname_history
+                    WHERE (LOWER(old_riot_name) = LOWER(?) AND LOWER(old_riot_tag) = LOWER(?))
+                       OR (LOWER(new_riot_name) = LOWER(?) AND LOWER(new_riot_tag) = LOWER(?))
+                    ORDER BY id DESC LIMIT 1
+                """, (riot_name, riot_tag, riot_name, riot_tag)).fetchone()
+            else:
+                row = c.execute("""
+                    SELECT puu_id FROM nickname_history
+                    WHERE LOWER(old_riot_name) = LOWER(?) OR LOWER(new_riot_name) = LOWER(?)
+                    ORDER BY id DESC LIMIT 1
+                """, (riot_name, riot_name)).fetchone()
+            
+            if not row:
+                return None
+            
+            puu_id = row[0]
+            # 현재 정보 다시 조회
+            cur = c.execute("""
+                SELECT riot_name, riot_tag, parent_riot_name, parent_riot_tag
+                FROM player_aliases WHERE puu_id = ?
+            """, (puu_id,)).fetchone()
+            if not cur:
+                return None
+            current_name, current_tag = cur[0], cur[1]
+            parent_name, parent_tag = cur[2], cur[3]
+        
+        # 히스토리
+        history = c.execute("""
+            SELECT old_riot_name, old_riot_tag, new_riot_name, new_riot_tag,
+                   detected_at, detected_match
+            FROM nickname_history
+            WHERE puu_id = ?
+            ORDER BY detected_at ASC
+        """, (puu_id,)).fetchall()
+        
+        # 경기 수
+        match_count = c.execute("""
+            SELECT COUNT(*) FROM match_players WHERE puu_id = ?
+        """, (puu_id,)).fetchone()[0]
+        
+        return {
+            "puu_id": puu_id,
+            "current_name": current_name,
+            "current_tag": current_tag,
+            "is_sub": parent_name is not None,
+            "parent_name": parent_name,
+            "parent_tag": parent_tag,
+            "match_count": match_count,
+            "history": [
+                {
+                    "old_name": h[0], "old_tag": h[1],
+                    "new_name": h[2], "new_tag": h[3],
+                    "detected_at": h[4], "match_id": h[5]
+                } for h in history
+            ]
+        }
     finally:
         conn.close()
