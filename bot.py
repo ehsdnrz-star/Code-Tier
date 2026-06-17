@@ -3865,6 +3865,169 @@ async def cmd_nickname_history(ctx, *, args: str = ""):
     await ctx.send(embed=embed)
 
 
+@bot.command(name="게임시간", aliases=["gametime", "duration", "시간통계", "평균시간"])
+async def cmd_game_time(ctx, *, args: str = ""):
+    """
+    경기 시간 통계 조회
+
+    사용법:
+      !게임시간              → 전체 통계
+      !게임시간 7            → 최근 7일
+      !게임시간 30           → 최근 30일
+      !게임시간 월           → 월별 통계
+      !게임시간 2026-06      → 특정 월 통계
+    """
+    from datetime import datetime, timedelta
+
+    args = (args or "").strip()
+    mode = "all"        # all / days / month_summary / specific_month
+    days = None
+    target_month = None
+    title_suffix = "전체"
+
+    if args:
+        if args.isdigit():
+            mode = "days"
+            days = max(1, min(int(args), 365))
+            title_suffix = f"최근 {days}일"
+        elif args in ["월", "month", "monthly", "월별"]:
+            mode = "month_summary"
+            title_suffix = "월별"
+        elif len(args) == 7 and args[4] == "-":  # YYYY-MM
+            mode = "specific_month"
+            target_month = args
+            title_suffix = args
+        else:
+            await ctx.send(
+                "❌ 사용법:\n"
+                "  `!게임시간` (전체)\n"
+                "  `!게임시간 7` (최근 N일)\n"
+                "  `!게임시간 월` (월별 통계)\n"
+                "  `!게임시간 2026-06` (특정 월)"
+            )
+            return
+
+    # DB에서 경기 데이터 가져오기
+    import sqlite3
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    rows = c.execute("""
+        SELECT match_id, game_length_ms, played_at, winning_team
+        FROM matches
+        WHERE game_length_ms > 0
+        ORDER BY played_at DESC
+    """).fetchall()
+    conn.close()
+
+    if not rows:
+        await ctx.send("❌ 저장된 경기 데이터가 없습니다.")
+        return
+
+    # 필터링
+    matches = []
+    now = datetime.now()
+    for r in rows:
+        if not r["played_at"]:
+            continue
+        try:
+            d = datetime.fromisoformat(r["played_at"])
+        except (ValueError, TypeError):
+            continue
+        minutes = r["game_length_ms"] / 60000
+
+        if mode == "days":
+            if (now - d).days <= days:
+                matches.append((d, minutes))
+        elif mode == "specific_month":
+            if d.strftime("%Y-%m") == target_month:
+                matches.append((d, minutes))
+        else:
+            matches.append((d, minutes))
+
+    if not matches:
+        await ctx.send(f"❌ `{title_suffix}` 기간에 해당하는 경기가 없습니다.")
+        return
+
+    # 월별 통계 모드
+    if mode == "month_summary":
+        from collections import defaultdict
+        monthly = defaultdict(list)
+        for d, m in matches:
+            monthly[d.strftime("%Y-%m")].append(m)
+
+        embed = discord.Embed(
+            title="📊 월별 경기 시간 통계",
+            color=0x5599FF,
+            timestamp=datetime.now()
+        )
+
+        lines = []
+        for month in sorted(monthly.keys(), reverse=True)[:12]:  # 최근 12개월
+            games = monthly[month]
+            avg = sum(games) / len(games)
+            total_h = sum(games) / 60
+            lines.append(
+                f"📅 **{month}**: {len(games)}경기 | 평균 {avg:.1f}분 | 총 {total_h:.1f}h"
+            )
+
+        embed.description = "\n".join(lines)
+        embed.set_footer(text=f"전체 {len(matches)}경기 분석")
+        await ctx.send(embed=embed)
+        return
+
+    # 일반 통계
+    lengths = [m for _, m in matches]
+    n = len(lengths)
+    avg = sum(lengths) / n
+    median = sorted(lengths)[n // 2]
+    mn, mx = min(lengths), max(lengths)
+    total_min = sum(lengths)
+    total_h = total_min / 60
+
+    # 분포
+    ranges = [(0, 20), (20, 25), (25, 30), (30, 35), (35, 40), (40, 9999)]
+    range_labels = ["~20분", "20-25분", "25-30분", "30-35분", "35-40분", "40분+"]
+    dist = []
+    for (lo, hi), label in zip(ranges, range_labels):
+        cnt = sum(1 for x in lengths if lo <= x < hi)
+        pct = cnt / n * 100
+        bar = "█" * int(pct / 4) if pct > 0 else ""
+        dist.append(f"`{label:8}` {bar:13} {cnt:>3}경기 ({pct:.0f}%)")
+
+    embed = discord.Embed(
+        title=f"⏱️ 경기 시간 통계 — {title_suffix}",
+        color=0x5599FF,
+        timestamp=datetime.now()
+    )
+
+    embed.add_field(
+        name="📊 기본 통계",
+        value=(
+            f"총 경기 수: **{n}경기**\n"
+            f"평균 시간: **{avg:.1f}분**\n"
+            f"중간값: {median:.1f}분\n"
+            f"최단/최장: {mn:.1f}분 / {mx:.1f}분\n"
+            f"총 플레이: {total_min:.0f}분 ({total_h:.1f}시간)"
+        ),
+        inline=False
+    )
+
+    embed.add_field(
+        name="📊 시간대별 분포",
+        value="\n".join(dist),
+        inline=False
+    )
+
+    if matches:
+        latest = max(matches, key=lambda x: x[0])
+        earliest = min(matches, key=lambda x: x[0])
+        period = f"{earliest[0].strftime('%Y-%m-%d')} ~ {latest[0].strftime('%Y-%m-%d')}"
+        embed.set_footer(text=f"기간: {period}")
+
+    await ctx.send(embed=embed)
+
+
 def validate_replay_against_session(session_code: str, replay_players: list) -> dict:
     """
     리플레이의 10명과 세션 참가자의 10명을 비교 검증
