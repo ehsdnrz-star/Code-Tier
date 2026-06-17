@@ -184,3 +184,37 @@ def parse_guest_input(text: str):
     # 정규화된 닉 (예: '게스트/미드/플')
     normalized_nick = f"{GUEST_PREFIX}{POSITION_KR_SHORT[position]}/{TIER_SHORT[tier]}"
     return position, tier, rating, normalized_nick
+
+
+# ===== 닉네임 정규화 (검색/매칭용) =====
+def normalize_nick(name: str) -> str:
+    """
+    닉네임 정규화 — 공백 제거 + 소문자 변환
+
+    예시:
+        'Code CK'  → 'codeck'
+        'CODE CK'  → 'codeck'
+        'codeck'   → 'codeck'
+        'Code  CK' → 'codeck'  (공백 2개도)
+
+    클랜 내 닉 중복 없음 가정. 정규화 키로 검색/매칭에 사용.
+    """
+    if not name:
+        return ""
+    return name.replace(" ", "").lower()
+
+
+def parse_nick_input(text: str):
+    """
+    사용자 입력에서 (닉, 태그) 추출. 태그 없어도 OK.
+
+    예시:
+        'Code CK'        → ('Code CK', '')
+        'Code CK#KR1'    → ('Code CK', 'KR1')
+        '코드 ck'         → ('코드 ck', '')
+    """
+    text = (text or "").strip()
+    if "#" in text:
+        parts = text.rsplit("#", 1)
+        return parts[0].strip(), parts[1].strip()
+    return text, ""

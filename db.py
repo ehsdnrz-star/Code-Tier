@@ -559,68 +559,52 @@ def list_all_sub_account_mappings() -> List[dict]:
 
 def find_alias(riot_name: str, riot_tag: str = None) -> Optional[dict]:
     """
-    닉네임으로 등록된 별칭 조회 (관대한 매칭)
-      1차: 정확 매칭 (대소문자 구분)
-      2차: 대소문자 무시 매칭
-      3차: 태그가 없으면 닉네임만으로 검색
+    닉네임으로 등록된 별칭 조회 — 정규화 키 기반
 
-    riot_tag=None 이면 닉네임만으로 검색
+    정규화: 공백 제거 + 소문자 변환
+    예) 'Code CK', 'CODE CK', 'codeck', 'Code  CK' → 모두 동일 매칭
+
+    riot_tag는 무시됨 (있어도 OK, 호환성). 닉네임만으로 검색.
+    동일 정규화 닉이 여러 개 있으면 본계정 우선 → initial_rating 높은 것 우선.
     """
     if not riot_name:
         return None
 
     # 앞뒤 공백 제거
     riot_name = riot_name.strip()
-    if riot_tag:
-        riot_tag = riot_tag.strip()
+
+    from config import normalize_nick
+    target_norm = normalize_nick(riot_name)
+    if not target_norm:
+        return None
 
     conn = get_conn()
     c = conn.cursor()
-    row = None
 
-    if riot_tag:
-        # 1차: 정확 매칭
-        row = c.execute("""
-            SELECT riot_name, riot_tag, initial_rating, main_position,
-                   sub_positions, sub_mults, puu_id,
-                   parent_riot_name, parent_riot_tag
-            FROM player_aliases WHERE riot_name = ? AND riot_tag = ?
-        """, (riot_name, riot_tag)).fetchone()
-
-        # 2차: 대소문자 무시 매칭
-        if not row:
-            row = c.execute("""
-                SELECT riot_name, riot_tag, initial_rating, main_position,
-                       sub_positions, sub_mults, puu_id,
-                       parent_riot_name, parent_riot_tag
-                FROM player_aliases
-                WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
-                LIMIT 1
-            """, (riot_name, riot_tag)).fetchone()
-    else:
-        # 3차: 태그 없이 닉네임만으로 검색 (case-insensitive)
-        row = c.execute("""
-            SELECT riot_name, riot_tag, initial_rating, main_position,
-                   sub_positions, sub_mults, puu_id,
-                   parent_riot_name, parent_riot_tag
-            FROM player_aliases
-            WHERE LOWER(riot_name) = LOWER(?)
-            ORDER BY initial_rating DESC LIMIT 1
-        """, (riot_name,)).fetchone()
-
+    # 모든 alias 가져와서 정규화 후 비교 (본계정 우선)
+    rows = c.execute("""
+        SELECT riot_name, riot_tag, initial_rating, main_position,
+               sub_positions, sub_mults, puu_id,
+               parent_riot_name, parent_riot_tag
+        FROM player_aliases
+        ORDER BY (parent_riot_name IS NULL) DESC, initial_rating DESC
+    """).fetchall()
     conn.close()
-    if not row:
-        return None
-    return {
-        "riot_name": row[0], "riot_tag": row[1],
-        "initial_rating": row[2], "main_position": row[3],
-        "sub_positions": row[4].split(",") if row[4] else [],
-        "sub_mults": _parse_sub_mults(row[5]),
-        "puu_id": row[6],
-        "parent_riot_name": row[7],
-        "parent_riot_tag": row[8],
-        "is_sub": row[7] is not None,
-    }
+
+    for row in rows:
+        if normalize_nick(row[0]) == target_norm:
+            return {
+                "riot_name": row[0], "riot_tag": row[1],
+                "initial_rating": row[2], "main_position": row[3],
+                "sub_positions": row[4].split(",") if row[4] else [],
+                "sub_mults": _parse_sub_mults(row[5]),
+                "puu_id": row[6],
+                "parent_riot_name": row[7],
+                "parent_riot_tag": row[8],
+                "is_sub": row[7] is not None,
+            }
+
+    return None
 
 
 def get_or_create_player(puu_id: str, riot_name: str, riot_tag: str) -> dict:
@@ -869,27 +853,32 @@ def get_player_stats(riot_name: str) -> Optional[dict]:
 
     # 1) alias 조회 (등록 정보) — case-insensitive 부분 검색
     riot_name = (riot_name or "").strip()
-    alias = c.execute("""
+    from config import normalize_nick
+    target_norm = normalize_nick(riot_name)
+
+    # 정규화 키로 본계정 우선 검색
+    all_aliases = c.execute("""
         SELECT riot_name, riot_tag, main_position, sub_positions, sub_mults,
                initial_rating, puu_id, parent_riot_name, parent_riot_tag
         FROM player_aliases
-        WHERE LOWER(riot_name) LIKE LOWER(?)
-        ORDER BY initial_rating DESC LIMIT 1
-    """, (f"%{riot_name}%",)).fetchone()
+        ORDER BY (parent_riot_name IS NULL) DESC, initial_rating DESC
+    """).fetchall()
+
+    alias = None
+    for a in all_aliases:
+        if normalize_nick(a[0]) == target_norm:
+            alias = a
+            break
 
     # 부계정이면 본계정 정보로 자동 리다이렉트
     sub_indicator = None
     if alias and alias[7]:  # parent_riot_name 존재 = 부계정
         sub_indicator = (alias[0], alias[1])  # 원래 부계정 닉
-        main_alias = c.execute("""
-            SELECT riot_name, riot_tag, main_position, sub_positions, sub_mults,
-                   initial_rating, puu_id, parent_riot_name, parent_riot_tag
-            FROM player_aliases
-            WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
-            LIMIT 1
-        """, (alias[7], alias[8])).fetchone()
-        if main_alias:
-            alias = main_alias
+        parent_norm = normalize_nick(alias[7])
+        for a in all_aliases:
+            if a[7] is None and normalize_nick(a[0]) == parent_norm:
+                alias = a
+                break
 
     if not alias:
         conn.close()
