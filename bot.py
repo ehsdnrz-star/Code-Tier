@@ -2592,7 +2592,8 @@ async def cmd_team(ctx, *, args: str = ""):
         return
 
     # 등록된 클랜원 정보 가져오기
-    all_aliases = db.list_all_aliases()
+    # 자동 매칭 후보 = 본계정만 (부계정으로 잘못 매칭되는 것 방지)
+    all_aliases = db.list_all_aliases(include_subs=False)
     if not all_aliases:
         await ctx.send("❌ 등록된 클랜원이 없습니다. `!등록` 명령어로 먼저 등록해주세요.")
         return
@@ -2623,9 +2624,14 @@ async def cmd_team(ctx, *, args: str = ""):
 
         link = db.get_discord_link(p["discord_id"])
         if link:
-            # 매핑된 alias 찾기
+            # 영구 매핑이 부계정을 가리키면 본계정으로 자동 변환
+            resolved = db.resolve_to_main(link["riot_name"], link["riot_tag"])
+            target_name = resolved["riot_name"] if resolved else link["riot_name"]
+            target_tag  = resolved["riot_tag"]  if resolved else link["riot_tag"]
+
+            # 매핑된 alias 찾기 (본계정만 후보에 있으므로 본계정과 비교)
             for alias in all_aliases:
-                if alias["riot_name"] == link["riot_name"] and alias["riot_tag"] == link["riot_tag"]:
+                if alias["riot_name"] == target_name and alias["riot_tag"] == target_tag:
                     pre_matched.append({
                         "discord": {"discord_id": p["discord_id"], "discord_name": p["discord_name"]},
                         "player": alias,
