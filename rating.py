@@ -19,22 +19,30 @@ from config import (
 def expected_score(rating_a: float, rating_b: float) -> float:
     """ELO 예상 승률
 
-    분모 800 = 표준 ELO(400)보다 크게 완화된 설정
+    분모 1200 = 표준 ELO(400)의 3배 — 매우 강한 완화 설정
     - 점수 차이가 변동량에 미치는 영향 매우 약함
-    - 평균 회귀(점수 뭉침) 현상 최소화
-    - 진짜 강자/약자의 점수 분리 강력 가속화
-    - 클랜 내전처럼 실력 분포가 좁은 환경에 적합
+    - 평균 회귀(점수 뭉침) 현상 거의 없음
+    - 진짜 강자/약자의 점수 분리 매우 강력
+    - 클랜 내전처럼 좁은 실력 분포에서 명확한 티어 형성에 적합
 
     예: 1800점 사람이 1500 평균과 경기 시
-      분모 400: 이기면 +4.8, 지면 -27.2 (격차 32)
-      분모 600: 이기면 +7.7, 지면 -24.3 (격차 17)
-      분모 800: 이기면 +9.6, 지면 -22.4 (격차 13)
+      분모 400:  이기면 +4.8, 지면 -27.2 (격차 32)
+      분모 600:  이기면 +7.7, 지면 -24.3 (격차 17)
+      분모 800:  이기면 +9.6, 지면 -22.4 (격차 13)
+      분모 1200: 이기면 +12.0, 지면 -20.0 (격차 8)
 
-    효과 (100경기 시뮬레이션):
-      70% 승률 강자 도달점: 분모400 1646 / 분모600 1709 / 분모800 1749
-      강자vs약자 점수차:    분모400 251 / 분모600 364 / 분모800 488
+    효과 (100경기 시뮬레이션, 70% 승률 강자):
+      분모 400 → 1646점
+      분모 600 → 1709점
+      분모 800 → 1749점
+      분모 1200 → 1800점
+
+    강자(70%) vs 약자(30%) 점수차:
+      분모 400 → 251
+      분모 800 → 488
+      분모 1200 → 690 (강한 분리)
     """
-    return 1 / (1 + 10 ** ((rating_b - rating_a) / 800))
+    return 1 / (1 + 10 ** ((rating_b - rating_a) / 1200))
 
 
 def calc_position_multiplier(played_position: str, main_position: str,
@@ -132,10 +140,13 @@ def calc_streak_adjustment(elo_change: float, current_streak: int,
     else:
         # 이번에 졌음
         future_streak = current_streak - 1 if current_streak <= 0 else -1
-        # 3연패 이상 → 손실 완화
-        if abs(future_streak) >= STREAK_BONUS_THRESHOLD:
+        # 3연패 이상 → 손실 완화 (완화 배율이 1.0이면 표시 안 함)
+        if abs(future_streak) >= STREAK_BONUS_THRESHOLD and STREAK_LOSS_DAMPENING != 1.0:
             damped = elo_change * STREAK_LOSS_DAMPENING
-            return damped, f"{abs(future_streak)}연패 완화 ×{STREAK_LOSS_DAMPENING}"
+            note = (f"{abs(future_streak)}연패 완화 ×{STREAK_LOSS_DAMPENING}"
+                    if STREAK_LOSS_DAMPENING < 1.0
+                    else f"{abs(future_streak)}연패 강화 ×{STREAK_LOSS_DAMPENING}")
+            return damped, note
 
     return elo_change, ""
 

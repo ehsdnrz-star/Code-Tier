@@ -45,8 +45,8 @@ MAX_SUB_POSITIONS  = 4     # 서브포지션 최대 등록 수
 
 # 연승/연패 보정
 STREAK_BONUS_THRESHOLD = 3     # 3연승 이상 보너스
-STREAK_BONUS_AMOUNT    = 5     # 연승 보너스 점수
-STREAK_LOSS_DAMPENING  = 0.8   # 연패 시 손실 완화 배율
+STREAK_BONUS_AMOUNT    = 3     # 연승 보너스 점수 (5 → 3 약화)
+STREAK_LOSS_DAMPENING  = 1.0   # 연패 완화 제거 (0.8 → 1.0, 약자가 자기 점수로 빠르게 수렴)
 
 # 기여도 보너스/패널티 (KDA + 딜점유율 기반, 최대 ±5점)
 CONTRIBUTION_MAX = 5.0
