@@ -218,3 +218,145 @@ def parse_nick_input(text: str):
         parts = text.rsplit("#", 1)
         return parts[0].strip(), parts[1].strip()
     return text, ""
+
+
+# ===============================================================
+# 시즌 2: 새 점수 시스템 (단순 ±20 + 매치업 + 가속)
+# ===============================================================
+
+# 기본 변동량
+BASE_WIN_POINTS  = 20      # 승리 기본 점수
+BASE_LOSE_POINTS = -20     # 패배 기본 점수
+
+# 매치업 보정 (옵션 C: 약자 우선 혼합)
+# 약팀 vs 강팀 점수차 기반
+MATCHUP_TIER1_THRESHOLD = 200     # 200점 이상 차이
+MATCHUP_TIER2_THRESHOLD = 400     # 400점 이상 차이
+
+# 약팀이 이김 (반전!): +1 or +2
+# 약팀이 짐 (예상):    +1 or +2 (어려운 매치, 부분 보호)
+# 강팀이 이김 (예상):  -1 or -2 (당연한 결과)
+# 강팀이 짐 (반전):    -2 or -4 (큰 페널티)
+
+# 연승/연패 단계별 가속
+STREAK_LEVELS = [
+    # (최소 연승/연패 수, 보너스/페널티)
+    (3, 3),   # 3-4연승: +3
+    (5, 5),   # 5-6연승: +5
+    (7, 7),   # 7-8연승: +7
+    (9, 9),   # 9+: +9
+]
+
+
+# ===============================================================
+# 티어 매핑 (50점 단위)
+# ===============================================================
+# 4 = 최하위, 1 = 최상위 (LoL 표준)
+
+TIER_RANGES = [
+    # (min_rating, tier_name, sub_division, emoji)
+    # 챌린저 (단일)
+    (2200, "챌린저",   None, "👑"),
+    # 그랜드마스터 (단일)
+    (2000, "그랜드마스터", None, "🔴"),
+    # 마스터 (단일)
+    (1800, "마스터",   None, "🟣"),
+    # 다이아 (4단계)
+    (1750, "다이아", 1, "💎"),
+    (1700, "다이아", 2, "💎"),
+    (1650, "다이아", 3, "💎"),
+    (1600, "다이아", 4, "💎"),
+    # 에메랄드
+    (1550, "에메랄드", 1, "🟢"),
+    (1500, "에메랄드", 2, "🟢"),
+    (1450, "에메랄드", 3, "🟢"),
+    (1400, "에메랄드", 4, "🟢"),
+    # 플래티넘
+    (1350, "플래티넘", 1, "🔵"),
+    (1300, "플래티넘", 2, "🔵"),
+    (1250, "플래티넘", 3, "🔵"),
+    (1200, "플래티넘", 4, "🔵"),
+    # 골드
+    (1150, "골드", 1, "🟡"),
+    (1100, "골드", 2, "🟡"),
+    (1050, "골드", 3, "🟡"),
+    (1000, "골드", 4, "🟡"),
+    # 실버 이하 (1000 미만)
+    (0,    "실버이하", None, "⚪"),
+]
+
+
+def get_tier_info(rating: float) -> dict:
+    """
+    점수를 티어 정보로 변환
+
+    예시:
+        1720 → {"tier": "다이아", "division": 2, "emoji": "💎",
+                "label": "💎 다이아 2", "full": "1720 💎 다이아 2"}
+        1850 → {"tier": "마스터", "division": None, "emoji": "🟣",
+                "label": "🟣 마스터", "full": "1850 🟣 마스터"}
+    """
+    rating = int(rating)
+    for min_r, tier, div, emoji in TIER_RANGES:
+        if rating >= min_r:
+            if div is None:
+                label = f"{emoji} {tier}"
+            else:
+                label = f"{emoji} {tier} {div}"
+            return {
+                "rating": rating,
+                "tier": tier,
+                "division": div,
+                "emoji": emoji,
+                "label": label,
+                "full": f"{rating} {label}",
+            }
+    # 최하위 fallback
+    return {
+        "rating": rating, "tier": "실버이하", "division": None,
+        "emoji": "⚪", "label": "⚪ 실버이하",
+        "full": f"{rating} ⚪ 실버이하",
+    }
+
+
+def tier_to_rating_range(tier_input: str) -> tuple:
+    """
+    티어명을 점수 범위로 변환 (운영진 산정 보조)
+
+    예시:
+        "다이아 2"  → (1700, 1749)
+        "마스터"    → (1800, 1999)
+        "골드 4"    → (1000, 1050)
+    """
+    tier_input = tier_input.strip()
+    # 티어명 + 숫자 분리
+    parts = tier_input.split()
+    if len(parts) == 2:
+        tier_name, div = parts[0], parts[1]
+        try:
+            div = int(div)
+        except ValueError:
+            div = None
+    else:
+        tier_name = parts[0]
+        div = None
+
+    # 한글 변환 (영문 입력 대응)
+    tier_kr_map = {
+        "iron": "아이언", "bronze": "브론즈", "silver": "실버",
+        "gold": "골드", "platinum": "플래티넘", "plat": "플래티넘",
+        "emerald": "에메랄드", "eme": "에메랄드",
+        "diamond": "다이아", "dia": "다이아",
+        "master": "마스터", "grandmaster": "그랜드마스터",
+        "gm": "그랜드마스터", "challenger": "챌린저", "chal": "챌린저",
+    }
+    tier_name = tier_kr_map.get(tier_name.lower(), tier_name)
+
+    # 매칭
+    for min_r, t, d, _ in TIER_RANGES:
+        if t == tier_name and (d == div or (d is None and div is None)):
+            # 자기보다 큰 min_r 중 가장 작은 것 = 바로 위 티어 시작점
+            higher = [m for m, *_ in TIER_RANGES if m > min_r]
+            max_r = min(higher) - 1 if higher else min_r + 199
+            return (min_r, max_r)
+    return None

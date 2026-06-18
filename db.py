@@ -2351,3 +2351,71 @@ def get_nickname_history(riot_name: str, riot_tag: str = None) -> Optional[dict]
         }
     finally:
         conn.close()
+
+
+# ===================================================================
+# 시즌 초기화 (시즌 2 — 새 점수 시스템 적용)
+# ===================================================================
+
+def reset_season(season_name: str = "season1_backup") -> dict:
+    """
+    시즌 초기화 — 모든 점수를 0으로, 전적 백업
+
+    처리:
+    1. 기존 players 테이블 데이터를 백업 테이블로 복사
+    2. 기존 rating_history도 백업
+    3. players의 rating/wins/losses/streak을 초기화
+    4. player_aliases의 initial_rating도 0으로
+    5. 매치 기록은 그대로 (재계산 가능)
+
+    반환: {"backed_up": N, "reset_players": N, "reset_aliases": N}
+    """
+    conn = get_conn()
+    c = conn.cursor()
+    try:
+        # 1. 백업 테이블 생성
+        backup_players = f"players_{season_name}"
+        backup_aliases = f"aliases_{season_name}"
+        backup_history = f"rating_history_{season_name}"
+
+        c.execute(f"DROP TABLE IF EXISTS {backup_players}")
+        c.execute(f"DROP TABLE IF EXISTS {backup_aliases}")
+        c.execute(f"DROP TABLE IF EXISTS {backup_history}")
+
+        c.execute(f"CREATE TABLE {backup_players} AS SELECT * FROM players")
+        c.execute(f"CREATE TABLE {backup_aliases} AS SELECT * FROM player_aliases")
+        c.execute(f"CREATE TABLE {backup_history} AS SELECT * FROM rating_history")
+
+        backed_up = c.execute(f"SELECT COUNT(*) FROM {backup_players}").fetchone()[0]
+
+        # 2. players 초기화 (puu_id, riot_name, riot_tag, main_position은 유지)
+        c.execute("""
+            UPDATE players SET
+                rating = 0,
+                wins = 0,
+                losses = 0,
+                current_streak = 0,
+                updated_at = ?
+        """, (datetime.now().isoformat(),))
+        reset_players = c.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+
+        # 3. aliases 초기화 (등록 정보 유지, initial_rating만 0)
+        c.execute("UPDATE player_aliases SET initial_rating = 0")
+        reset_aliases = c.execute("SELECT COUNT(*) FROM player_aliases").fetchone()[0]
+
+        # 4. rating_history는 백업했으니 새로 시작 (선택)
+        # 기존 데이터 보존을 위해 history는 비우지 않음. 필요시 봇에서 시즌별 필터.
+
+        conn.commit()
+        return {
+            "success": True,
+            "backed_up": backed_up,
+            "reset_players": reset_players,
+            "reset_aliases": reset_aliases,
+            "backup_players_table": backup_players,
+        }
+    except Exception as e:
+        conn.rollback()
+        return {"success": False, "error": str(e)}
+    finally:
+        conn.close()

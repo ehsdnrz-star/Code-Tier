@@ -165,50 +165,108 @@ def calculate_rating_change(
     sub_mults: List = None
 ) -> dict:
     """
-    종합 레이팅 변동 계산
-    반환: {
-        new_rating, total_change, elo_change, position_mult,
-        position_type, contribution, streak_note, ...
-    }
+    시즌2 새 알고리즘: 단순 ±20 + 매치업 보정 + 연승/연패 가속
+
+    공식:
+      최종 = (기본 ±20) × 포지션 배율
+           + 기여도(±5)
+           + 매치업 보정(±1 or ±2)
+           + 연승/연패 가속(단계별)
+
+    매치업 보정 (옵션 C):
+      점수차 200~399: 약자 우선
+        약팀 승: +1 / 약팀 패: +1 / 강팀 승: -1 / 강팀 패: -2
+      점수차 400+:
+        약팀 승: +2 / 약팀 패: +2 / 강팀 승: -2 / 강팀 패: -4
+
+    연승/연패 가속:
+      3-4: ±3 / 5-6: ±5 / 7-8: ±7 / 9+: ±9
     """
-    # 1. 기본 ELO 변동
-    exp = expected_score(current_rating, opponent_avg)
-    actual = 1.0 if won else 0.0
-    elo_change = K_FACTOR * (actual - exp)
+    from config import (
+        BASE_WIN_POINTS, BASE_LOSE_POINTS,
+        MATCHUP_TIER1_THRESHOLD, MATCHUP_TIER2_THRESHOLD,
+        STREAK_LEVELS, STREAK_BONUS_THRESHOLD,
+    )
+
+    # 1. 기본 ±20
+    base_change = BASE_WIN_POINTS if won else BASE_LOSE_POINTS
 
     # 2. 포지션 배율
     pos_mult, pos_type = calc_position_multiplier(
         played_position, main_position, sub_positions, sub_mults
     )
-    elo_change *= pos_mult
+    base_with_pos = base_change * pos_mult
 
-    # 3. 기여도 보너스 (±5)
+    # 3. 기여도 (±5)
     contribution = calc_contribution_score(kda, damage_share, played_position)
 
-    # 4. 연승/연패 보정
-    streak_adjusted, streak_note = calc_streak_adjustment(
-        elo_change, current_streak, won
-    )
+    # 4. 매치업 보정 (점수차 기반, 옵션 C: 약자 우선)
+    team_diff = team_avg - opponent_avg  # 우리팀 - 상대팀
+    abs_diff = abs(team_diff)
 
-    # 5. 합산
-    total_change = streak_adjusted + contribution
+    matchup_bonus = 0
+    matchup_note = ""
+    if abs_diff >= MATCHUP_TIER1_THRESHOLD:
+        is_weak_team = team_diff < 0  # 우리팀이 약함
+        tier = 2 if abs_diff >= MATCHUP_TIER2_THRESHOLD else 1
+
+        if is_weak_team:
+            # 약팀: 이기든 지든 + (어려운 매치 보너스)
+            if won:
+                matchup_bonus = tier   # 약팀 승 (반전!)
+                matchup_note = f"약팀 승리 +{tier}"
+            else:
+                matchup_bonus = tier   # 약팀 패 (예상, 부분 보호)
+                matchup_note = f"약팀 매치 +{tier}"
+        else:
+            # 강팀
+            if won:
+                matchup_bonus = -tier   # 강팀 승 (당연, 보상 적음)
+                matchup_note = f"강팀 승리 -{tier}"
+            else:
+                matchup_bonus = -tier * 2   # 강팀 패 (반전, 큰 페널티)
+                matchup_note = f"강팀 패배 -{tier*2}"
+
+    # 5. 연승/연패 가속 (단계별)
+    if won:
+        future_streak = current_streak + 1 if current_streak >= 0 else 1
+    else:
+        future_streak = current_streak - 1 if current_streak <= 0 else -1
+
+    streak_bonus = 0
+    streak_note = ""
+    abs_streak = abs(future_streak)
+    if abs_streak >= STREAK_BONUS_THRESHOLD:
+        # 가장 높은 단계 찾기
+        for min_count, amount in reversed(STREAK_LEVELS):
+            if abs_streak >= min_count:
+                if won:
+                    streak_bonus = amount
+                    streak_note = f"{abs_streak}연승 +{amount}"
+                else:
+                    streak_bonus = -amount
+                    streak_note = f"{abs_streak}연패 {streak_bonus}"
+                break
+
+    # 6. 합산
+    total_change = base_with_pos + contribution + matchup_bonus + streak_bonus
     new_rating = max(100, current_rating + total_change)
 
-    # 새 연승 streak
-    if won:
-        new_streak = current_streak + 1 if current_streak >= 0 else 1
-    else:
-        new_streak = current_streak - 1 if current_streak <= 0 else -1
+    # 새 streak
+    new_streak = future_streak
 
     return {
         "new_rating":     new_rating,
         "total_change":   total_change,
-        "elo_change":     streak_adjusted,
-        "elo_raw":        elo_change / pos_mult if pos_mult else 0,
+        "elo_change":     base_with_pos,      # 기존 호환 (포지션 적용된 기본)
+        "elo_raw":        base_change,        # 기본 ±20
         "position_mult":  pos_mult,
         "position_type":  pos_type,
         "contribution":   contribution,
+        "matchup_bonus":  matchup_bonus,
+        "matchup_note":   matchup_note,
         "streak_note":    streak_note,
+        "streak_bonus":   streak_bonus,
         "new_streak":     new_streak,
         "is_main":        pos_type == "메인포지션",
     }

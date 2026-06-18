@@ -22,7 +22,7 @@ from config import (
     UPLOAD_REMINDER_HOURS, DEFAULT_RATING,
     SCRIM_SESSION_TIMEOUT_MIN, MAX_SUB_POSITIONS,
     POSITION_EMOJI, POSITION_KR, VALID_POSITIONS,
-    normalize_position
+    normalize_position, get_tier_info, tier_to_rating_range
 )
 import db
 from rating import calculate_rating_change
@@ -1500,7 +1500,8 @@ async def cmd_ranking(ctx, *, args: str = ""):
         label_str = f" `[{label}]`" if label else ""
 
         lines.append(
-            f"{rank} {pos} **{p['riot_name']}**{label_str} ⭐{p['rating']:.0f} | {record}{streak}"
+            f"{rank} {pos} **{p['riot_name']}**{label_str} "
+            f"{get_tier_info(p['rating'])['full']} | {record}{streak}"
         )
 
     embed.description = "\n".join(lines)
@@ -1562,7 +1563,11 @@ async def cmd_stats(ctx, *, name: str = None):
     if desc_lines:
         embed.description = "\n\n".join(desc_lines)
 
-    embed.add_field(name="⭐ 레이팅", value=f"**{player['rating']:.0f}**", inline=True)
+    embed.add_field(
+        name="⭐ 레이팅",
+        value=f"**{get_tier_info(player['rating'])['full']}**",
+        inline=False
+    )
     embed.add_field(name="📍 메인", value=POSITION_KR.get(player["main_position"], "—"), inline=True)
     embed.add_field(name="📌 서브", value=subs_kr, inline=True)
     embed.add_field(name="📊 전적",
@@ -4048,6 +4053,162 @@ async def cmd_game_time(ctx, *, args: str = ""):
         embed.set_footer(text=f"기간: {period}")
 
     await ctx.send(embed=embed)
+
+
+@bot.command(name="티어변환", aliases=["티어", "tier"])
+async def cmd_tier_convert(ctx, *, args: str = ""):
+    """
+    티어 ↔ 점수 양방향 변환
+
+    사용법:
+      !티어변환 1720         → 점수 → 티어
+      !티어변환 다이아 2     → 티어 → 점수 범위
+      !티어변환 마스터       → 티어 → 점수 범위
+    """
+    from config import get_tier_info, tier_to_rating_range
+
+    args = (args or "").strip()
+    if not args:
+        await ctx.send(
+            "❌ 사용법:\n"
+            "  `!티어변환 1720`       → 점수 → 티어\n"
+            "  `!티어변환 다이아 2`   → 티어 → 점수 범위\n"
+            "  `!티어변환 마스터`     → 티어 → 점수 범위"
+        )
+        return
+
+    # 숫자인지 확인
+    try:
+        rating = int(args)
+        info = get_tier_info(rating)
+        embed = discord.Embed(
+            title="🎯 티어 변환 — 점수 → 티어",
+            description=f"## {info['full']}",
+            color=0x5599FF,
+        )
+        await ctx.send(embed=embed)
+        return
+    except ValueError:
+        pass
+
+    # 티어명으로 검색
+    rng = tier_to_rating_range(args)
+    if rng:
+        info_low = get_tier_info(rng[0])
+        info_high = get_tier_info(rng[1])
+        embed = discord.Embed(
+            title="🎯 티어 변환 — 티어 → 점수",
+            description=(
+                f"**{info_low['label']}**\n"
+                f"점수 범위: **{rng[0]} ~ {rng[1]}**"
+            ),
+            color=0x5599FF,
+        )
+        await ctx.send(embed=embed)
+        return
+
+    await ctx.send(
+        f"❌ `{args}` 인식 불가\n"
+        "예: `1720`, `다이아 2`, `에메랄드 1`, `마스터`, `챌린저`"
+    )
+
+
+@bot.command(name="시즌초기화", aliases=["seasonreset", "reset"])
+@commands.has_permissions(administrator=True)
+async def cmd_season_reset(ctx, *, args: str = ""):
+    """
+    시즌 초기화 — 모든 점수 0으로, 기존 데이터 백업
+
+    사용법:
+      !시즌초기화 시즌1백업
+        → 기존 데이터를 'players_시즌1백업' 같은 백업 테이블로
+        → 모든 클랜원의 점수/승패/연승 초기화
+
+    ⚠️ 관리자 전용. 확인 메시지 후 진행.
+    """
+    args = (args or "").strip()
+    if not args:
+        await ctx.send(
+            "❌ 사용법: `!시즌초기화 백업이름`\n"
+            "예: `!시즌초기화 season1` → 'players_season1' 등 백업 테이블 생성"
+        )
+        return
+
+    # 백업 이름 정규화 (영문/숫자/_만)
+    import re
+    clean_name = re.sub(r'[^a-zA-Z0-9_가-힣]', '', args)
+    if not clean_name:
+        await ctx.send("❌ 백업 이름은 영문/숫자/한글만 사용 가능합니다.")
+        return
+
+    # 확인 메시지
+    confirm_embed = discord.Embed(
+        title="⚠️ 시즌 초기화 확인",
+        description=(
+            f"**다음 작업을 수행합니다:**\n\n"
+            f"1. 모든 player 점수/승패/연승 → **0** 초기화\n"
+            f"2. 모든 alias initial_rating → 0\n"
+            f"3. 기존 데이터를 백업 테이블로 보관:\n"
+            f"   - `players_{clean_name}`\n"
+            f"   - `aliases_{clean_name}`\n"
+            f"   - `rating_history_{clean_name}`\n\n"
+            f"**보존되는 것:**\n"
+            f"- 등록 정보 (닉, 메인/서브 포지션)\n"
+            f"- 디스코드 매핑 / 부계정 매핑\n"
+            f"- 매치 기록 (matches, match_players)\n"
+            f"- 닉네임 히스토리\n\n"
+            f"⚠️ **되돌릴 수 없습니다.** 진행하시려면 30초 안에 ✅ 클릭."
+        ),
+        color=0xFF6666,
+    )
+    msg = await ctx.send(embed=confirm_embed)
+    await msg.add_reaction("✅")
+    await msg.add_reaction("❌")
+
+    def check(reaction, user):
+        return (user == ctx.author and str(reaction.emoji) in ["✅", "❌"]
+                and reaction.message.id == msg.id)
+
+    try:
+        reaction, user = await bot.wait_for("reaction_add", timeout=30.0, check=check)
+    except asyncio.TimeoutError:
+        await ctx.send("⏱️ 시간 초과 — 초기화 취소됨")
+        return
+
+    if str(reaction.emoji) == "❌":
+        await ctx.send("❌ 시즌 초기화 취소됨")
+        return
+
+    # 진행
+    await ctx.send("🔄 시즌 초기화 진행 중...")
+    result = db.reset_season(season_name=clean_name)
+
+    if result["success"]:
+        embed = discord.Embed(
+            title="✅ 시즌 초기화 완료",
+            color=0x00CC88,
+        )
+        embed.add_field(name="백업된 클랜원", value=f"{result['backed_up']}명", inline=True)
+        embed.add_field(name="초기화된 점수", value=f"{result['reset_players']}명", inline=True)
+        embed.add_field(name="초기화된 alias", value=f"{result['reset_aliases']}개", inline=True)
+        embed.add_field(
+            name="백업 테이블",
+            value=f"`players_{clean_name}`\n`aliases_{clean_name}`\n`rating_history_{clean_name}`",
+            inline=False
+        )
+        embed.add_field(
+            name="다음 단계",
+            value=(
+                "1. 운영진이 클랜원 점수 재산정\n"
+                "2. `!수정 닉 점수 X` 로 각자 입력\n"
+                "   또는 `!등록`으로 다시 등록\n"
+                "3. `!티어변환` 명령어로 점수 가이드 활용"
+            ),
+            inline=False,
+        )
+        await ctx.send(embed=embed)
+    else:
+        await ctx.send(f"❌ 초기화 실패: {result.get('error', '알 수 없음')}")
 
 
 def validate_replay_against_session(session_code: str, replay_players: list) -> dict:
