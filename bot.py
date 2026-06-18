@@ -1714,8 +1714,9 @@ async def update_scrim_message(interaction: discord.Interaction, session_code: s
     if not session:
         return
     participants = db.get_scrim_participants(session_code)
+    cancelled = db.get_scrim_cancelled(session_code)
 
-    embed = build_scrim_embed(session, participants)
+    embed = build_scrim_embed(session, participants, cancelled=cancelled)
     try:
         await interaction.message.edit(embed=embed)
     except Exception as e:
@@ -1897,7 +1898,8 @@ def build_finalized_embed(session, playing, stack, extra, total, forced_by=None)
     return embed
 
 
-def build_scrim_embed(session: dict, participants: list, closed: bool = False) -> discord.Embed:
+def build_scrim_embed(session: dict, participants: list, closed: bool = False,
+                      cancelled: list = None) -> discord.Embed:
     code = session["session_code"]
     current = len(participants)
     max_p = session["max_players"]
@@ -1921,7 +1923,18 @@ def build_scrim_embed(session: dict, participants: list, closed: bool = False) -
         for i, p in enumerate(participants, 1):
             via = "🔧" if p.get("joined_by") and p["joined_by"] != p["discord_id"] else "✋"
             lines.append(f"`{i:2d}.` {via} <@{p['discord_id']}>")
-        embed.add_field(name="참여자", value="\n".join(lines), inline=False)
+        embed.add_field(name="✋ 참여자", value="\n".join(lines), inline=False)
+
+    # 취소자 명단 (있는 경우만)
+    if cancelled:
+        lines = []
+        for i, p in enumerate(cancelled, 1):
+            lines.append(f"`{i:2d}.` <@{p['discord_id']}>")
+        embed.add_field(
+            name=f"❌ 취소자 ({len(cancelled)}명)",
+            value="\n".join(lines),
+            inline=False
+        )
 
     embed.set_footer(text="✋=직접 참여 / 🔧=추가됨   |   참여/취소: 아래 버튼")
     return embed
@@ -1990,7 +2003,8 @@ async def cmd_scrim_start(ctx, *, args: str = ""):
     # 모집 시작 메시지 + 버튼
     session = db.get_scrim_session(session_code)
     participants = db.get_scrim_participants(session_code)
-    embed = build_scrim_embed(session, participants)
+    cancelled = db.get_scrim_cancelled(session_code)
+    embed = build_scrim_embed(session, participants, cancelled=cancelled)
     view = ScrimJoinView(session_code)
 
     info_msg = (
@@ -2060,7 +2074,8 @@ async def cmd_scrim_add(ctx, session_code_arg: str = None, *members: discord.Mem
                 participants = db.get_scrim_participants(session_code)
                 updated_session = db.get_scrim_session(session_code)
                 is_full = len(participants) >= updated_session["max_players"]
-                embed = build_scrim_embed(updated_session, participants, closed=is_full)
+                cancelled = db.get_scrim_cancelled(session_code)
+                embed = build_scrim_embed(updated_session, participants, closed=is_full, cancelled=cancelled)
                 if is_full:
                     view = discord.ui.View()
                     view.add_item(discord.ui.Button(label="🔒 모집 마감",
@@ -2098,7 +2113,8 @@ async def cmd_scrim_list(ctx, session_code_arg: str = None):
         return
 
     participants = db.get_scrim_participants(session_code)
-    embed = build_scrim_embed(session, participants,
+    cancelled = db.get_scrim_cancelled(session_code)
+    embed = build_scrim_embed(session, participants, cancelled=cancelled,
                               closed=(session["status"] != "open"))
     await ctx.send(embed=embed)
 

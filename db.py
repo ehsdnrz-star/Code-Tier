@@ -215,6 +215,18 @@ def init_db():
     except sqlite3.OperationalError:
         pass  # 이미 있음
 
+    # scrim_participants에 status 컬럼 (참여 'active' / 취소 'cancelled')
+    try:
+        c.execute("ALTER TABLE scrim_participants ADD COLUMN status TEXT DEFAULT 'active'")
+    except sqlite3.OperationalError:
+        pass
+
+    # scrim_participants에 cancelled_at 추가 (취소 시각)
+    try:
+        c.execute("ALTER TABLE scrim_participants ADD COLUMN cancelled_at TEXT")
+    except sqlite3.OperationalError:
+        pass
+
     conn.commit()
     conn.close()
 
@@ -1285,21 +1297,48 @@ def add_scrim_participant(session_code: str, discord_id: str,
             return {"success": False, "reason": f"세션이 마감되었습니다 (상태: {status})"}
 
         current = c.execute("""
-            SELECT COUNT(*) FROM scrim_participants WHERE session_code = ?
+            SELECT COUNT(*) FROM scrim_participants
+            WHERE session_code = ? AND status = 'active'
         """, (session_code,)).fetchone()[0]
 
         if current >= max_players and not force:
             return {"success": False, "reason": "정원 초과",
                     "current_count": current, "max_players": max_players}
 
-        # 중복 체크
+        # 중복 체크 — status에 따라 다르게 처리
         already = c.execute("""
-            SELECT 1 FROM scrim_participants
+            SELECT status FROM scrim_participants
             WHERE session_code = ? AND discord_id = ?
         """, (session_code, discord_id)).fetchone()
         if already:
-            return {"success": False, "reason": "이미 참여 중",
-                    "current_count": current, "max_players": max_players}
+            if already[0] == 'active':
+                return {"success": False, "reason": "이미 참여 중",
+                        "current_count": current, "max_players": max_players}
+            # 취소했던 사람 → 다시 참여 (status를 active로 부활)
+            c.execute("""
+                UPDATE scrim_participants
+                SET status = 'active', cancelled_at = NULL,
+                    joined_at = ?, joined_by = ?
+                WHERE session_code = ? AND discord_id = ?
+            """, (datetime.now().isoformat(), joined_by or discord_id,
+                  session_code, discord_id))
+            new_count = current + 1
+            new_max = max_players
+            # 정원 채워지면 자동 마감
+            if new_count >= new_max:
+                c.execute("""
+                    UPDATE scrim_sessions SET status = 'full', closed_at = ?
+                    WHERE session_code = ?
+                """, (datetime.now().isoformat(), session_code))
+            conn.commit()
+            return {
+                "success": True,
+                "current_count": new_count,
+                "max_players": new_max,
+                "is_full": new_count >= new_max,
+                "max_increased": False,
+                "rejoined": True
+            }
 
         # 강제 추가 시 정원 늘리기
         new_max = max_players
@@ -1309,11 +1348,11 @@ def add_scrim_participant(session_code: str, discord_id: str,
                 UPDATE scrim_sessions SET max_players = ? WHERE session_code = ?
             """, (new_max, session_code))
 
-        # 추가
+        # 신규 추가
         c.execute("""
             INSERT INTO scrim_participants
-            (session_code, discord_id, discord_name, joined_at, joined_by)
-            VALUES (?, ?, ?, ?, ?)
+            (session_code, discord_id, discord_name, joined_at, joined_by, status)
+            VALUES (?, ?, ?, ?, ?, 'active')
         """, (session_code, discord_id, discord_name,
               datetime.now().isoformat(), joined_by or discord_id))
 
@@ -1347,15 +1386,18 @@ def add_scrim_participant(session_code: str, discord_id: str,
 
 
 def remove_scrim_participant(session_code: str, discord_id: str) -> bool:
+    """참여 취소 — 행 삭제하지 않고 status='cancelled'로 변경 (취소자 명단에 남김)"""
     conn = get_conn()
     c = conn.cursor()
+    # 활성 참여 중인 사람만 취소 가능
     c.execute("""
-        DELETE FROM scrim_participants
-        WHERE session_code = ? AND discord_id = ?
-    """, (session_code, discord_id))
-    deleted = c.rowcount > 0
+        UPDATE scrim_participants
+        SET status = 'cancelled', cancelled_at = ?
+        WHERE session_code = ? AND discord_id = ? AND status = 'active'
+    """, (datetime.now().isoformat(), session_code, discord_id))
+    changed = c.rowcount > 0
 
-    if deleted:
+    if changed:
         # 마감 풀기 (다시 모집 가능)
         c.execute("""
             UPDATE scrim_sessions SET status = 'open', closed_at = NULL
@@ -1364,17 +1406,36 @@ def remove_scrim_participant(session_code: str, discord_id: str) -> bool:
 
     conn.commit()
     conn.close()
-    return deleted
+    return changed
+
+
+def get_scrim_cancelled(session_code: str) -> List[dict]:
+    """취소자 명단 (취소한 시각 순)"""
+    conn = get_conn()
+    c = conn.cursor()
+    rows = c.execute("""
+        SELECT discord_id, discord_name, joined_at, cancelled_at
+        FROM scrim_participants
+        WHERE session_code = ? AND status = 'cancelled'
+        ORDER BY cancelled_at ASC
+    """, (session_code,)).fetchall()
+    conn.close()
+    return [
+        {
+            "discord_id": r[0], "discord_name": r[1],
+            "joined_at": r[2], "cancelled_at": r[3]
+        } for r in rows
+    ]
 
 
 def get_scrim_participants(session_code: str) -> List[dict]:
-    """참여자 목록 (참가 순서대로)"""
+    """참여자 목록 (참가 순서대로) — status='active' 만"""
     conn = get_conn()
     c = conn.cursor()
     rows = c.execute("""
         SELECT discord_id, discord_name, joined_at, joined_by
         FROM scrim_participants
-        WHERE session_code = ?
+        WHERE session_code = ? AND status = 'active'
         ORDER BY joined_at ASC
     """, (session_code,)).fetchall()
     conn.close()
