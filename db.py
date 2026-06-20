@@ -2222,12 +2222,19 @@ def check_and_update_nickname(puu_id: str, new_name: str, new_tag: str,
                 WHERE parent_riot_name = ? AND parent_riot_tag = ?
             """, (new_name, new_tag, old_name, old_tag))
         
-        # 3. discord_alias_link 업데이트 (디스코드 매핑)
-        c.execute("""
-            UPDATE discord_alias_link
-            SET riot_name = ?, riot_tag = ?
-            WHERE riot_name = ? AND riot_tag = ?
-        """, (new_name, new_tag, old_name, old_tag))
+        # 3. discord_alias_link 업데이트 (디스코드 매핑) — 정규화 기반 매칭
+        from config import normalize_nick
+        old_norm = normalize_nick(old_name)
+        link_rows = c.execute("""
+            SELECT discord_id, riot_name, riot_tag FROM discord_alias_link
+        """).fetchall()
+        for d_id, r_name, r_tag in link_rows:
+            if normalize_nick(r_name) == old_norm:
+                c.execute("""
+                    UPDATE discord_alias_link
+                    SET riot_name = ?, riot_tag = ?
+                    WHERE discord_id = ?
+                """, (new_name, new_tag, d_id))
         
         # 4. 히스토리 기록
         c.execute("""

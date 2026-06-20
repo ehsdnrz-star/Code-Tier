@@ -205,6 +205,27 @@ async def handle_rofl_upload(message: discord.Message, attachments: list):
                 await msg.edit(content=f"⚠️ 이미 처리된 경기입니다 (match_id: `{match_info['match_id']}`)")
                 continue
 
+            # ============== 닉네임 변경 자동 감지 (검증 전!) ==============
+            # PUUID 기반으로 player_aliases + discord_alias_link 자동 업데이트
+            # → 검증 시 새 닉으로 매칭되어 닉 변경자도 정상 처리됨
+            nickname_changes = []
+            for p in match_info["players"]:
+                pid = p.get("puuid") or p.get("puu_id")
+                if not pid:
+                    continue
+                change = db.check_and_update_nickname(
+                    pid, p["riot_name"], p["riot_tag"],
+                    match_id=match_info["match_id"]
+                )
+                if change.get("changed"):
+                    nickname_changes.append(change)
+
+            # 닉 변경 감지 시 채널에 알림
+            if nickname_changes:
+                print(f"📢 닉네임 변경 감지: {len(nickname_changes)}건")
+                embed = build_nickname_change_embed(nickname_changes)
+                await message.channel.send(embed=embed)
+
             # ============== 세션 참가자 매칭 검증 ==============
             pending_session = PENDING_REPLAY_LINKS.get(message.channel.id)
             is_force_mode = message.channel.id in FORCE_REPLAY_LINKS
@@ -234,25 +255,6 @@ async def handle_rofl_upload(message: discord.Message, attachments: list):
 
                 if guest_puuids:
                     print(f"🎫 게스트 자리 {len(guest_puuids)}명 — 레이팅 반영 제외")
-
-            # ============== 닉네임 변경 자동 감지 ==============
-            nickname_changes = []
-            for p in match_info["players"]:
-                pid = p.get("puuid") or p.get("puu_id")
-                if not pid or pid in guest_puuids:
-                    continue
-                change = db.check_and_update_nickname(
-                    pid, p["riot_name"], p["riot_tag"],
-                    match_id=match_info["match_id"]
-                )
-                if change.get("changed"):
-                    nickname_changes.append(change)
-
-            # 닉 변경 감지 시 채널에 알림
-            if nickname_changes:
-                print(f"📢 닉네임 변경 감지: {len(nickname_changes)}건")
-                embed = build_nickname_change_embed(nickname_changes)
-                await message.channel.send(embed=embed)
 
             # 검증 통과 또는 강제 모드 → 레이팅 처리
             results = await process_match(
