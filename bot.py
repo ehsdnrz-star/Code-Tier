@@ -789,30 +789,37 @@ async def cmd_register(ctx, *, args: str = ""):
 @manager_only()
 async def cmd_update(ctx, *, args: str = ""):
     """
-    두 가지 형식 지원:
+    태그 있어도 OK, 없어도 OK (정규화 매칭)
 
-    [형식 A] !등록 스타일 (한 번에 여러 필드)
-      !수정 개프리#CODE 1500 원딜 1 미드 95 3 탑 65
-      !수정 개프리#CODE 1500           (점수만)
-      !수정 개프리#CODE 1500 원딜       (점수+메인)
+    [형식 A] 한 번에 여러 필드
+      !수정 개프리 1500 원딜 1 미드 95 3 탑 65
+      !수정 개프리#CODE 1500 원딜              (태그 호환)
+      !수정 codeck 1500 원딜 1 미드            (정규화)
 
     [형식 B] 키워드 스타일 (필드 하나씩)
-      !수정 개프리#CODE 점수 1500
-      !수정 개프리#CODE 메인 미드
-      !수정 개프리#CODE 서브 1 정글 3 서폿
+      !수정 개프리 점수 1500
+      !수정 개프리 메인 미드
+      !수정 개프리 서브 1 정글 3 서폿
     """
     args = args.strip()
     if not args:
         await ctx.send(
             "❌ 사용법:\n"
-            "**형식 A** (한 번에 여러 필드): `!수정 닉#태그 점수 메인 서브정보...`\n"
-            "  예: `!수정 개프리#CODE 1500 원딜 1 미드 95 3 탑 65`\n\n"
-            "**형식 B** (필드 하나씩): `!수정 닉#태그 [점수|메인|서브] 값`\n"
-            "  예: `!수정 개프리#CODE 점수 1500`"
+            "**형식 A** (한 번에): `!수정 닉 점수 메인 서브정보...`\n"
+            "  예: `!수정 개프리 1500 원딜 1 미드 95`\n\n"
+            "**형식 B** (키워드): `!수정 닉 [점수|메인|서브] 값`\n"
+            "  예: `!수정 개프리 점수 1500`\n\n"
+            "_※ 태그(#KR1) 없이도 OK_"
         )
         return
 
-    # 닉#태그 분리
+    FIELD_KEYWORDS = ["점수", "rating", "메인", "main", "서브", "sub"]
+
+    # ============ 닉/나머지 분리 ============
+    riot_id = None
+    rest_str = None
+
+    # Case 1: # 포함 — 기존 방식
     if "#" in args:
         hash_pos = args.find("#")
         space_after_hash = args.find(" ", hash_pos)
@@ -822,22 +829,41 @@ async def cmd_update(ctx, *, args: str = ""):
         riot_id = args[:space_after_hash].strip()
         rest_str = args[space_after_hash:].strip()
     else:
-        # # 없으면 키워드로 분리 시도 (형식 B만 가능)
-        FIELD_KEYWORDS = ["점수", "rating", "메인", "main", "서브", "sub"]
+        # Case 2: # 없음 — 키워드 위치 찾기 (형식 B)
         tokens = args.split()
         field_idx = -1
         for i, t in enumerate(tokens):
             if t.lower() in FIELD_KEYWORDS:
                 field_idx = i
                 break
-        if field_idx < 1:
-            await ctx.send(
-                "❌ 태그 없이 형식 A는 사용할 수 없습니다.\n"
-                "키워드 형식을 사용하거나 닉#태그 형식으로 입력해주세요."
-            )
-            return
-        riot_id = " ".join(tokens[:field_idx])
-        rest_str = " ".join(tokens[field_idx:])
+
+        if field_idx >= 1:
+            # 형식 B
+            riot_id = " ".join(tokens[:field_idx])
+            rest_str = " ".join(tokens[field_idx:])
+        else:
+            # Case 3: # 없음 + 키워드 없음 — 첫 숫자 위치 찾기 (형식 A)
+            num_idx = -1
+            for i, t in enumerate(tokens):
+                try:
+                    int(t)
+                    num_idx = i
+                    break
+                except ValueError:
+                    continue
+
+            if num_idx >= 1:
+                riot_id = " ".join(tokens[:num_idx])
+                rest_str = " ".join(tokens[num_idx:])
+            else:
+                await ctx.send(
+                    "❌ 형식 인식 실패\n"
+                    "**형식 A**: `!수정 닉 점수 메인 서브...`\n"
+                    "  예: `!수정 개프리 1500 원딜 1 미드`\n\n"
+                    "**형식 B**: `!수정 닉 [점수|메인|서브] 값`\n"
+                    "  예: `!수정 개프리 점수 1500`"
+                )
+                return
 
     name, tag = parse_riot_id(riot_id)
 
