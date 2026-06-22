@@ -2587,19 +2587,29 @@ async def cmd_clear_pending(ctx):
 # 명령어 — 팀 자동 구성
 # ============================================================
 
-@bot.command(name="팀짜기", aliases=["team", "balance"])
+@bot.command(name="팀짜기", aliases=["team", "balance", "특별팀짜기", "specialteam"])
 @staff_only()
 async def cmd_team(ctx, *, args: str = ""):
     """
-    !팀짜기 #260522-01
-    → 세션의 10명을 자동으로 팀 구성
+    !팀짜기 #260522-01           → 일반 모드 (메인 우선)
+    !특별팀짜기 #260522-01       → 특별내전 (서브 포지션으로만 팀 구성)
     """
+    # 특별 모드 감지 (alias로 호출됐는지)
+    is_special = ctx.invoked_with in ("특별팀짜기", "specialteam")
+
     args = args.strip()
     if not args:
-        await ctx.send(
-            "❌ 사용법: `!팀짜기 #세션코드`\n"
-            "예: `!팀짜기 #260522-01`"
-        )
+        if is_special:
+            await ctx.send(
+                "❌ 사용법: `!특별팀짜기 #세션코드`\n"
+                "예: `!특별팀짜기 #260522-01`\n"
+                "_※ 모든 참가자가 서브 포지션으로만 게임_"
+            )
+        else:
+            await ctx.send(
+                "❌ 사용법: `!팀짜기 #세션코드`\n"
+                "예: `!팀짜기 #260522-01`"
+            )
         return
 
     session_code = args.strip("#").strip()
@@ -2758,25 +2768,44 @@ async def cmd_team(ctx, *, args: str = ""):
         stats = db.get_player_stats(p["riot_name"])
         current_rating = stats["rating"] if stats else p.get("initial_rating", DEFAULT_RATING)
 
+        # 특별 모드: main_position 비우기 → 등록된 서브 포지션만 사용
+        # (메인 자리에 못 가니까 본인 메인이 아닌 서브 자리로만 배정됨)
+        if is_special:
+            main_pos = ""
+            sub_pos = list(p.get("sub_positions", []))  # 메인 추가 X (진짜 서브만)
+        else:
+            main_pos = p.get("main_position", "")
+            sub_pos = p.get("sub_positions", [])
+
         players.append({
             "riot_name": p["riot_name"],
             "riot_tag":  p["riot_tag"],
             "discord_id": m["discord"]["discord_id"],
             "discord_name": m["discord"]["discord_name"],
             "rating": current_rating,
-            "main_position": p.get("main_position", ""),
-            "sub_positions": p.get("sub_positions", []),
-            "sub_mults": p.get("sub_mults", [None] * 4)  # 커스텀 배율 (없으면 기본 배율 사용)
+            "main_position": main_pos,
+            "sub_positions": sub_pos,
+            "sub_mults": p.get("sub_mults", [None] * 4)
         })
 
     try:
         if len(players) == 10:
             # ===== 10명 — 1,2안 (기존) + 3안 (1,2안과 다른 구성) =====
             # 1,2안: 점수 낮은 사람 메인 우선 보너스 적용
-            results_normal = auto_balance(players, top_n=2, use_low_main_bonus=True)
+            # 특별 모드: 비등록 포지션 금지
+            results_normal = auto_balance(players, top_n=2,
+                                          use_low_main_bonus=True,
+                                          forbid_off=is_special)
 
             if not results_normal:
-                await ctx.send("❌ 적절한 팀 구성을 찾을 수 없습니다.")
+                if is_special:
+                    await ctx.send(
+                        "❌ 특별내전 팀 구성 불가\n"
+                        "참가자들의 서브 포지션이 부족해서 비등록 자리 없이는 5:5 매치가 안 됩니다.\n"
+                        "_(서브 포지션을 더 등록한 인원이 필요합니다)_"
+                    )
+                else:
+                    await ctx.send("❌ 적절한 팀 구성을 찾을 수 없습니다.")
                 return
 
             # 1,2안 팀 분할을 제외 목록에 추가
@@ -2789,18 +2818,22 @@ async def cmd_team(ctx, *, args: str = ""):
 
             # 3안: 보너스 제외 + 1,2안과 다른 팀 구성
             results_no_bonus = auto_balance(
-                players, top_n=1, use_low_main_bonus=False, exclude_splits=exclude
+                players, top_n=1, use_low_main_bonus=False,
+                exclude_splits=exclude, forbid_off=is_special
             )
 
             # 만약 무보너스 알고리즘으로 다른 게 안 나오면, 보너스 모드로 다음 후보 시도
             if not results_no_bonus:
                 results_no_bonus = auto_balance(
-                    players, top_n=1, use_low_main_bonus=True, exclude_splits=exclude
+                    players, top_n=1, use_low_main_bonus=True,
+                    exclude_splits=exclude, forbid_off=is_special
                 )
 
-            # 그래도 못 찾으면 기존 동작 (어쩔 수 없음)
+            # 그래도 못 찾으면 기존 동작 (특별 모드여도 일반 사용)
             if not results_no_bonus:
-                results_no_bonus = auto_balance(players, top_n=1, use_low_main_bonus=False)
+                results_no_bonus = auto_balance(players, top_n=1,
+                                                use_low_main_bonus=False,
+                                                forbid_off=is_special)
 
             # 3개 합치기 — 1, 2안은 기존 / 3안은 무보너스 (혹은 다른 조합)
             all_three = results_normal[:2] + results_no_bonus[:1]
@@ -2808,25 +2841,41 @@ async def cmd_team(ctx, *, args: str = ""):
             # DB 저장 (팀선택 시 사용)
             db.save_balance_options(session_code, all_three)
 
-            await ctx.send(
-                f"⚖️ **`{session_code}` 자동 팀 구성 — 3개 후보**\n"
-                f"`#1` `#2` 안: 낮은 점수자 메인 우선 알고리즘 적용\n"
-                f"`#3` 안: 1·2안과 다른 팀 구성 (대안 제시)\n"
-                f"👇 아래 버튼으로 선택하세요."
-            )
+            if is_special:
+                # 특별내전: SPECIAL_SESSIONS 마킹 + 1시간 자동 파기
+                SPECIAL_SESSIONS.add(session_code)
+                asyncio.create_task(
+                    auto_expire_special_session(session_code, ctx.channel)
+                )
+                await ctx.send(
+                    f"🌟 **`{session_code}` 특별내전 팀 구성 — 3개 후보**\n"
+                    f"_서브 포지션 전용 — 점수 영향 없는 이벤트성 내전_\n\n"
+                    f"⚠️ **리플레이 등록 안 됨 (점수 반영 X)**\n"
+                    f"⏱️ **1시간 후 세션 자동 파기**\n"
+                    f"👇 아래 안 중 하나로 게임 진행하세요!"
+                )
+            else:
+                await ctx.send(
+                    f"⚖️ **`{session_code}` 자동 팀 구성 — 3개 후보**\n"
+                    f"`#1` `#2` 안: 낮은 점수자 메인 우선 알고리즘 적용\n"
+                    f"`#3` 안: 1·2안과 다른 팀 구성 (대안 제시)\n"
+                    f"👇 아래 버튼으로 선택하세요."
+                )
 
             for idx, result in enumerate(all_three, 1):
                 # 3안 표시는 살짝 다르게
                 label = f"#{idx}안" + (" (대안)" if idx == 3 else "")
-                embed = build_balance_embed(result, idx, session_code, 3, label=label)
+                embed = build_balance_embed(result, idx, session_code, 3,
+                                             label=label, is_special=is_special)
                 await ctx.send(embed=embed)
 
-            # 팀선택 버튼 메시지 (마지막에)
-            select_view = TeamSelectView(session_code, num_options=3)
-            await ctx.send(
-                "**🎯 위 안 중 하나를 선택해주세요** (스태프/운영진만 가능)",
-                view=select_view
-            )
+            # 팀선택 버튼 메시지 (마지막에) - 특별 모드는 선택 의미 없으니 생략
+            if not is_special:
+                select_view = TeamSelectView(session_code, num_options=3)
+                await ctx.send(
+                    "**🎯 위 안 중 하나를 선택해주세요** (스태프/운영진만 가능)",
+                    view=select_view
+                )
 
         else:
             # ===== 20명 — 균형 잡힌 두 게임 분할 + 세션 자동 분리 =====
@@ -2885,19 +2934,29 @@ async def cmd_team(ctx, *, args: str = ""):
 
 
 def build_balance_embed(result: dict, option_num: int, session_code: str, total: int,
-                       label: str = None) -> discord.Embed:
+                       label: str = None, is_special: bool = False) -> discord.Embed:
     """팀짜기 결과 임베드 생성"""
     from team_balance import get_position_multiplier, get_position_label
 
     color_map = {1: 0xFFD700, 2: 0xC0C0C0, 3: 0xCD7F32}
+    if is_special:
+        color_map = {1: 0xFF66CC, 2: 0xCC66FF, 3: 0x9966FF}
+
+    title_prefix = "🌟 특별내전 " if is_special else "⚖️ "
     title_text = label or f"#{option_num}안"
+
+    main_count = result['blue']['main_count'] + result['red']['main_count']
+    desc_lines = [
+        f"**유효 점수차**: {result['effective_diff']:.0f} (원본 점수차: {result['rating_diff']:.0f})"
+    ]
+    if is_special:
+        desc_lines.append(f"_🌟 서브 포지션 전용 모드 — 메인 미배정 정상_")
+    else:
+        desc_lines.append(f"배치 적합도: {main_count}/10 메인 배치")
+
     embed = discord.Embed(
-        title=f"⚖️ {title_text} — `{session_code}`",
-        description=(
-            f"**유효 점수차**: {result['effective_diff']:.0f} "
-            f"(원본 점수차: {result['rating_diff']:.0f})\n"
-            f"배치 적합도: {result['blue']['main_count'] + result['red']['main_count']}/10 메인 배치"
-        ),
+        title=f"{title_prefix}{title_text} — `{session_code}`",
+        description="\n".join(desc_lines),
         color=color_map.get(option_num, 0x5599FF)
     )
 
@@ -3809,6 +3868,33 @@ async def scrim_expiry_loop():
 # 세션 코드 → 다음 업로드를 어디에 연결할지 임시 저장
 PENDING_REPLAY_LINKS = {}    # {channel_id: session_code}
 FORCE_REPLAY_LINKS  = set()  # 강제 등록 대기 중인 channel_id (검증 스킵)
+SPECIAL_SESSIONS    = set()  # 특별내전 세션 코드 (리플레이 등록 금지)
+
+
+async def auto_expire_special_session(session_code: str, channel):
+    """특별내전 세션을 1시간 후 자동 파기"""
+    try:
+        await asyncio.sleep(3600)  # 1시간
+
+        # 세션이 아직 존재하는지 확인
+        session = db.get_scrim_session(session_code)
+        if session:
+            db.delete_scrim_session(session_code)
+            SPECIAL_SESSIONS.discard(session_code)
+            try:
+                await channel.send(
+                    f"🌟 특별내전 세션 `{session_code}` 자동 파기 완료\n"
+                    f"_1시간 경과 — 세션 데이터 삭제됨_"
+                )
+            except Exception:
+                pass
+        else:
+            # 이미 삭제됨
+            SPECIAL_SESSIONS.discard(session_code)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        print(f"❌ 특별내전 자동 파기 오류 ({session_code}): {e}")
 
 
 def build_nickname_change_embed(changes: list) -> discord.Embed:
@@ -4463,6 +4549,14 @@ async def cmd_force_link_replay(ctx, session_code_arg: str = None):
         await ctx.send(f"❌ 세션을 찾을 수 없습니다: `{session_code}`")
         return
 
+    # 특별내전 세션은 리플레이 등록 불가
+    if session_code in SPECIAL_SESSIONS:
+        await ctx.send(
+            f"🌟 `{session_code}` 는 **특별내전 세션**입니다.\n"
+            "이벤트성 내전이라 강제 등록도 불가합니다."
+        )
+        return
+
     linked = db.get_session_with_replay(session_code)
     if linked and linked.get("match_id"):
         await ctx.send(
@@ -4509,6 +4603,15 @@ async def cmd_link_replay(ctx, session_code_arg: str = None):
     session = db.get_scrim_session(session_code)
     if not session:
         await ctx.send(f"❌ 세션을 찾을 수 없습니다: `{session_code}`")
+        return
+
+    # 특별내전 세션은 리플레이 등록 불가 (점수 영향 없는 이벤트성)
+    if session_code in SPECIAL_SESSIONS:
+        await ctx.send(
+            f"🌟 `{session_code}` 는 **특별내전 세션**입니다.\n"
+            "이벤트성 내전이라 리플레이 등록(점수 반영)이 불가합니다.\n"
+            "_세션은 1시간 후 자동 파기됩니다._"
+        )
         return
 
     # 이미 리플레이가 연결되어 있는지 확인

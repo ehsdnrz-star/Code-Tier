@@ -196,12 +196,13 @@ def evaluate_team_split(blue_players: List[dict], red_players: List[dict],
 
 def auto_balance(players: List[dict], top_n: int = 3,
                  use_low_main_bonus: bool = True,
-                 exclude_splits: Optional[set] = None) -> List[dict]:
+                 exclude_splits: Optional[set] = None,
+                 forbid_off: bool = False) -> List[dict]:
     """
     10명을 받아 최적 5:5 조합 top_n개 반환
     use_low_main_bonus: 점수 낮은 사람 메인 우선 알고리즘 적용 여부
     exclude_splits: 제외할 팀 분할들 (frozenset of riot_name)
-                    이미 1,2안에서 사용된 팀 분할을 제외하고 다른 조합 찾을 때 사용
+    forbid_off: True면 비등록 포지션이 한 명이라도 있는 조합 제외 (특별내전용)
     """
     if len(players) != 10:
         raise ValueError(f"정확히 10명이 필요합니다. (입력: {len(players)}명)")
@@ -232,6 +233,12 @@ def auto_balance(players: List[dict], top_n: int = 3,
 
         evaluation = evaluate_team_split(blue_team, red_team, use_low_main_bonus)
         if evaluation:
+            # 비등록 포지션 검사 (forbid_off=True일 때)
+            if forbid_off:
+                off_count = (evaluation["blue"].get("off_count", 0) +
+                            evaluation["red"].get("off_count", 0))
+                if off_count > 0:
+                    continue
             results.append(evaluation)
 
     # 종합 점수 높은 순으로 정렬
