@@ -170,6 +170,21 @@ def init_db():
         )
     """)
 
+    # 수정 이력 (!수정으로 변경한 alias 정보 추적)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS alias_update_log (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            riot_name       TEXT,
+            riot_tag        TEXT,
+            field           TEXT,
+            old_value       TEXT,
+            new_value       TEXT,
+            updated_by_id   TEXT,
+            updated_by_name TEXT,
+            updated_at      TEXT
+        )
+    """)
+
     # 선택된 팀 구성
     c.execute("""
         CREATE TABLE IF NOT EXISTS selected_teams (
@@ -300,8 +315,11 @@ def register_alias(riot_name: str, riot_tag: str, initial_rating: float,
         conn.close()
 
 
-def update_player_field(riot_name: str, riot_tag: str, field: str, value) -> bool:
-    """등록된 플레이어 필드 수정 (case-insensitive 매칭)"""
+def update_player_field(riot_name: str, riot_tag: str, field: str, value,
+                        by_user_id: str = None, by_user_name: str = None) -> bool:
+    """등록된 플레이어 필드 수정 (case-insensitive 매칭)
+    by_user_id/by_user_name 제공 시 alias_update_log에 자동 기록
+    """
     valid_fields = {
         "점수": "rating", "rating": "rating",
         "메인": "main_position", "main": "main_position",
@@ -315,6 +333,17 @@ def update_player_field(riot_name: str, riot_tag: str, field: str, value) -> boo
     conn = get_conn()
     c = conn.cursor()
     try:
+        # 기존 값 가져오기 (로깅용)
+        old_value = None
+        if by_user_id:
+            alias_field = {"rating": "initial_rating"}.get(db_field, db_field)
+            old = c.execute(f"""
+                SELECT {alias_field} FROM player_aliases
+                WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
+            """, (riot_name, riot_tag)).fetchone()
+            if old:
+                old_value = old[0]
+
         # players 테이블 업데이트 (case-insensitive)
         c.execute(f"""
             UPDATE players SET {db_field} = ?, updated_at = ?
@@ -328,11 +357,29 @@ def update_player_field(riot_name: str, riot_tag: str, field: str, value) -> boo
             WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
         """, (value, riot_name, riot_tag))
 
-        # rowcount 체크 — player_aliases가 업데이트되었으면 성공으로 판정
         conn.commit()
-        return c.rowcount > 0
+        success = c.rowcount > 0
+
+        # 로깅 (옵션, 값이 실제로 바뀐 경우만)
+        if success and by_user_id:
+            # 숫자 비교는 float로, 텍스트는 str로
+            try:
+                same = float(old_value) == float(value)
+            except (ValueError, TypeError):
+                same = str(old_value) == str(value)
+            if not same:
+                c.execute("""
+                    INSERT INTO alias_update_log
+                    (riot_name, riot_tag, field, old_value, new_value,
+                     updated_by_id, updated_by_name, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (riot_name, riot_tag, field,
+                      str(old_value), str(value),
+                      by_user_id, by_user_name or by_user_id, now))
+                conn.commit()
+
+        return success
     finally:
-        conn.close()
         conn.close()
 
 
@@ -355,7 +402,8 @@ def delete_player(riot_name: str, riot_tag: str) -> bool:
 
 
 def update_sub_positions(riot_name: str, riot_tag: str,
-                        sub_positions: List[str], sub_mults: List) -> bool:
+                        sub_positions: List[str], sub_mults: List,
+                        by_user_id: str = None, by_user_name: str = None) -> bool:
     """서브 포지션 + 커스텀 배율 동시 업데이트"""
     now = datetime.now().isoformat()
     sub_str = ",".join(sub_positions)
@@ -367,6 +415,16 @@ def update_sub_positions(riot_name: str, riot_tag: str,
     conn = get_conn()
     c = conn.cursor()
     try:
+        # 기존 값 조회 (로깅용)
+        old_sub_str = ""
+        if by_user_id:
+            old = c.execute("""
+                SELECT sub_positions FROM player_aliases
+                WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
+            """, (riot_name, riot_tag)).fetchone()
+            if old:
+                old_sub_str = old[0] or ""
+
         c.execute("""
             UPDATE player_aliases
             SET sub_positions = ?, sub_mults = ?
@@ -380,7 +438,21 @@ def update_sub_positions(riot_name: str, riot_tag: str,
         """, (sub_str, now, riot_name, riot_tag))
 
         conn.commit()
-        return rows > 0
+        success = rows > 0
+
+        # 로깅 (옵션)
+        if success and by_user_id and old_sub_str != sub_str:
+            c.execute("""
+                INSERT INTO alias_update_log
+                (riot_name, riot_tag, field, old_value, new_value,
+                 updated_by_id, updated_by_name, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (riot_name, riot_tag, "서브",
+                  old_sub_str, sub_str,
+                  by_user_id, by_user_name or by_user_id, now))
+            conn.commit()
+
+        return success
     finally:
         conn.close()
 
@@ -2426,3 +2498,88 @@ def reset_season(season_name: str = "season1_backup") -> dict:
         return {"success": False, "error": str(e)}
     finally:
         conn.close()
+
+
+# ===================================================================
+# 수정 이력 추적 (alias_update_log)
+# ===================================================================
+
+def log_alias_update(riot_name: str, riot_tag: str, field: str,
+                     old_value, new_value,
+                     updated_by_id: str, updated_by_name: str) -> bool:
+    """
+    !수정 변경사항을 기록 (값이 실제로 바뀐 경우만)
+    """
+    if str(old_value) == str(new_value):
+        return False  # 동일 값은 기록 안 함
+
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("""
+        INSERT INTO alias_update_log
+        (riot_name, riot_tag, field, old_value, new_value,
+         updated_by_id, updated_by_name, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (riot_name, riot_tag, field,
+          str(old_value), str(new_value),
+          updated_by_id, updated_by_name, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_alias_update_history(riot_name: str, limit: int = 30) -> List[dict]:
+    """특정 alias의 수정 이력 (최신순)"""
+    from config import normalize_nick
+    target_norm = normalize_nick(riot_name)
+
+    conn = get_conn()
+    c = conn.cursor()
+    rows = c.execute("""
+        SELECT riot_name, riot_tag, field, old_value, new_value,
+               updated_by_id, updated_by_name, updated_at
+        FROM alias_update_log
+        ORDER BY updated_at DESC
+    """).fetchall()
+    conn.close()
+
+    # 정규화로 매칭
+    result = []
+    for r in rows:
+        if normalize_nick(r[0]) == target_norm:
+            result.append({
+                "riot_name": r[0], "riot_tag": r[1],
+                "field": r[2], "old_value": r[3], "new_value": r[4],
+                "updated_by_id": r[5], "updated_by_name": r[6],
+                "updated_at": r[7],
+            })
+        if len(result) >= limit:
+            break
+    return result
+
+
+def get_recent_update_logs(days: int = 7, limit: int = 100) -> List[dict]:
+    """최근 N일간 모든 수정 로그 (최신순)"""
+    from datetime import timedelta
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+
+    conn = get_conn()
+    c = conn.cursor()
+    rows = c.execute("""
+        SELECT riot_name, riot_tag, field, old_value, new_value,
+               updated_by_id, updated_by_name, updated_at
+        FROM alias_update_log
+        WHERE updated_at >= ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+    """, (cutoff, limit)).fetchall()
+    conn.close()
+
+    return [
+        {
+            "riot_name": r[0], "riot_tag": r[1],
+            "field": r[2], "old_value": r[3], "new_value": r[4],
+            "updated_by_id": r[5], "updated_by_name": r[6],
+            "updated_at": r[7],
+        } for r in rows
+    ]

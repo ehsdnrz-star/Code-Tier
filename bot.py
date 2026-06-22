@@ -906,7 +906,9 @@ async def cmd_update(ctx, *, args: str = ""):
         updates_applied = []
 
         # 점수 업데이트
-        if db.update_player_field(name, tag, "점수", new_rating):
+        if db.update_player_field(name, tag, "점수", new_rating,
+                                    by_user_id=str(ctx.author.id),
+                                    by_user_name=ctx.author.display_name):
             updates_applied.append(f"⭐ 점수 → {new_rating}")
         else:
             await ctx.send(f"❌ 점수 수정 실패")
@@ -922,7 +924,9 @@ async def cmd_update(ctx, *, args: str = ""):
                     f"사용 가능: 탑/정글/미드/원딜/서폿"
                 )
                 return
-            if db.update_player_field(name, tag, "메인", main_normalized):
+            if db.update_player_field(name, tag, "메인", main_normalized,
+                                        by_user_id=str(ctx.author.id),
+                                        by_user_name=ctx.author.display_name):
                 updates_applied.append(f"📍 메인 → {POSITION_KR.get(main_normalized, main_normalized)}")
             else:
                 await ctx.send("⚠️ 점수만 수정됨. 메인 수정 실패")
@@ -937,7 +941,9 @@ async def cmd_update(ctx, *, args: str = ""):
             if parse_error:
                 await ctx.send(f"⚠️ 점수/메인은 수정됨. 서브 파싱 오류: {parse_error}")
                 return
-            if db.update_sub_positions(name, tag, subs, sub_mults):
+            if db.update_sub_positions(name, tag, subs, sub_mults,
+                                        by_user_id=str(ctx.author.id),
+                                        by_user_name=ctx.author.display_name):
                 # 서브 표시
                 from config import SUB_POSITION_MULTS
                 sub_lines = []
@@ -993,14 +999,18 @@ async def cmd_update(ctx, *, args: str = ""):
             await ctx.send(parse_error)
             return
 
-        success = db.update_sub_positions(name, tag, subs, sub_mults)
+        success = db.update_sub_positions(name, tag, subs, sub_mults,
+                                            by_user_id=str(ctx.author.id),
+                                            by_user_name=ctx.author.display_name)
         if success:
             await ctx.send(f"✅ 수정 완료: `{name}#{tag}` 서브포지션")
         else:
             await ctx.send(f"❌ 수정 실패")
         return
 
-    success = db.update_player_field(name, tag, field, final_value)
+    success = db.update_player_field(name, tag, field, final_value,
+                                        by_user_id=str(ctx.author.id),
+                                        by_user_name=ctx.author.display_name)
     if success:
         await ctx.send(f"✅ 수정 완료: `{name}#{tag}` {field} → {value}")
     else:
@@ -4323,6 +4333,146 @@ async def cmd_season_reset(ctx, *, args: str = ""):
         await ctx.send(embed=embed)
     else:
         await ctx.send(f"❌ 초기화 실패: {result.get('error', '알 수 없음')}")
+
+
+@bot.command(name="수정이력", aliases=["updatehistory", "edithistory"])
+@staff_only()
+async def cmd_update_history(ctx, *, riot_id: str = ""):
+    """
+    !수정이력 닉
+    → 특정 alias의 모든 !수정 변경 기록 (최신순)
+
+    예: !수정이력 개프리
+        !수정이력 Code CK
+    """
+    riot_id = riot_id.strip()
+    if not riot_id:
+        await ctx.send(
+            "❌ 사용법: `!수정이력 닉네임`\n"
+            "예: `!수정이력 개프리` / `!수정이력 Code CK`"
+        )
+        return
+
+    # # 있으면 닉만 추출
+    if "#" in riot_id:
+        riot_id = riot_id.split("#")[0].strip()
+
+    logs = db.get_alias_update_history(riot_id, limit=20)
+
+    if not logs:
+        await ctx.send(
+            f"📭 `{riot_id}` 의 수정 이력이 없습니다.\n"
+            f"_(시즌2 알고리즘 적용 후의 !수정 기록만 추적됩니다)_"
+        )
+        return
+
+    embed = discord.Embed(
+        title=f"📋 수정 이력 — {logs[0]['riot_name']}#{logs[0]['riot_tag']}",
+        description=f"최근 {len(logs)}건 (최신순)",
+        color=0x5599FF,
+    )
+
+    for log in logs[:15]:
+        try:
+            dt = datetime.fromisoformat(log["updated_at"])
+            when = dt.strftime("%m-%d %H:%M")
+        except Exception:
+            when = log["updated_at"][:16]
+
+        # 값 표시 정리
+        old_val = log["old_value"] or "-"
+        new_val = log["new_value"] or "-"
+        if log["field"] == "서브":
+            old_val = old_val or "(없음)"
+            new_val = new_val or "(없음)"
+
+        embed.add_field(
+            name=f"⏰ {when} — by {log['updated_by_name']}",
+            value=f"**{log['field']}**: `{old_val}` → `{new_val}`",
+            inline=False,
+        )
+
+    if len(logs) > 15:
+        embed.set_footer(text=f"... 그 외 {len(logs) - 15}건 더 있음")
+
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="수정로그", aliases=["updatelog", "editlog"])
+@staff_only()
+async def cmd_update_log(ctx, *, args: str = ""):
+    """
+    !수정로그            → 최근 7일 모든 수정 기록
+    !수정로그 1          → 최근 1일
+    !수정로그 30         → 최근 30일
+    """
+    args = (args or "").strip()
+    try:
+        days = int(args) if args else 7
+    except ValueError:
+        await ctx.send(
+            "❌ 사용법: `!수정로그 [일수]`\n"
+            "예: `!수정로그` (7일) / `!수정로그 30` (30일)"
+        )
+        return
+
+    if days < 1 or days > 365:
+        await ctx.send("❌ 일수는 1~365 사이여야 합니다.")
+        return
+
+    logs = db.get_recent_update_logs(days=days, limit=100)
+
+    if not logs:
+        await ctx.send(f"📭 최근 {days}일간 수정 기록이 없습니다.")
+        return
+
+    embed = discord.Embed(
+        title=f"📋 수정 로그 — 최근 {days}일",
+        description=f"총 {len(logs)}건 (최신순, 최대 100건)",
+        color=0x5599FF,
+    )
+
+    # 통계
+    user_counts = {}
+    for log in logs:
+        user_counts[log["updated_by_name"]] = user_counts.get(log["updated_by_name"], 0) + 1
+    top_editors = sorted(user_counts.items(), key=lambda x: -x[1])[:5]
+    editor_summary = ", ".join(f"{u} ({c})" for u, c in top_editors)
+    embed.add_field(
+        name="👥 변경 횟수 TOP",
+        value=editor_summary or "없음",
+        inline=False,
+    )
+
+    # 최근 변경 (최대 15건)
+    lines = []
+    for log in logs[:15]:
+        try:
+            dt = datetime.fromisoformat(log["updated_at"])
+            when = dt.strftime("%m-%d %H:%M")
+        except Exception:
+            when = log["updated_at"][:16]
+
+        target = log["riot_name"]
+        field = log["field"]
+        old_val = (log["old_value"] or "-")[:20]
+        new_val = (log["new_value"] or "-")[:20]
+
+        lines.append(
+            f"⏰ `{when}` **{target}** — {field}: `{old_val}` → `{new_val}` "
+            f"_(by {log['updated_by_name']})_"
+        )
+
+    embed.add_field(
+        name=f"📝 최근 변경 (15건)",
+        value="\n".join(lines)[:1024] or "없음",
+        inline=False,
+    )
+
+    if len(logs) > 15:
+        embed.set_footer(text=f"... 그 외 {len(logs) - 15}건 더 있음")
+
+    await ctx.send(embed=embed)
 
 
 def validate_replay_against_session(session_code: str, replay_players: list) -> dict:
