@@ -10,6 +10,7 @@ bot.py — Discord 봇 메인
 
 import os
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta
 
 import discord
@@ -4059,8 +4060,7 @@ async def cmd_game_time(ctx, *, args: str = ""):
             return
 
     # DB에서 경기 데이터 가져오기
-    import sqlite3
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = db.get_conn()
     conn.row_factory = sqlite3.Row
     c = conn.cursor()
     rows = c.execute("""
