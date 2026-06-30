@@ -1618,6 +1618,51 @@ async def cmd_stats(ctx, *, name: str = None):
     elif player["streak"] <= -3:
         embed.add_field(name="❄️ 연패", value=f"{abs(player['streak'])}연패", inline=True)
 
+    # ⏱️ 게임 시간 통계 (본계정 + 부계정 통합)
+    if player["puu_id"]:
+        # 본계정 + 부계정 puuid 모두 수집
+        target_puuids = {player["puu_id"]}
+        conn = db.get_conn()
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+        sub_rows = c.execute("""
+            SELECT p.puu_id FROM player_aliases pa
+            LEFT JOIN players p ON LOWER(pa.riot_name)=LOWER(p.riot_name)
+                               AND LOWER(pa.riot_tag)=LOWER(p.riot_tag)
+            WHERE LOWER(pa.parent_riot_name) = LOWER(?)
+              AND LOWER(pa.parent_riot_tag) = LOWER(?)
+        """, (player["riot_name"], player["riot_tag"])).fetchall()
+        for r in sub_rows:
+            if r["puu_id"]:
+                target_puuids.add(r["puu_id"])
+
+        # 게임 시간 통계
+        placeholders = ",".join("?" * len(target_puuids))
+        time_rows = c.execute(f"""
+            SELECT DISTINCT m.match_id, m.game_length_ms
+            FROM matches m
+            JOIN match_players mp ON m.match_id = mp.match_id
+            WHERE m.game_length_ms > 0
+              AND mp.puu_id IN ({placeholders})
+        """, tuple(target_puuids)).fetchall()
+        conn.close()
+
+        if time_rows:
+            lengths = [r["game_length_ms"] / 60000 for r in time_rows]
+            avg_min = sum(lengths) / len(lengths)
+            total_h = sum(lengths) / 60
+            min_t, max_t = min(lengths), max(lengths)
+
+            embed.add_field(
+                name="⏱️ 게임 시간",
+                value=(
+                    f"평균 **{avg_min:.1f}분** | "
+                    f"최단 {min_t:.0f}분 / 최장 {max_t:.0f}분\n"
+                    f"누적 **{total_h:.1f}시간** ({len(time_rows)}경기)"
+                ),
+                inline=False
+            )
+
     # 최근 경기 5개
     if player["puu_id"]:
         recent = db.get_recent_matches(player["puu_id"], limit=5)
@@ -1698,11 +1743,12 @@ class ScrimJoinView(discord.ui.View):
         )
 
         if result["success"]:
-            await update_scrim_message(interaction, self.session_code)
+            # interaction 응답을 먼저 보내고 (3초 제한 회피) update는 백그라운드로
             await interaction.response.send_message(
                 f"✅ 참여 완료! ({result['current_count']}/{result['max_players']})",
                 ephemeral=True
             )
+            asyncio.create_task(update_scrim_message(interaction, self.session_code))
             # 정원 다 차면 자동 마감 처리
             if result.get("is_full"):
                 await finalize_scrim_session(interaction.channel, self.session_code)
@@ -1729,8 +1775,8 @@ class ScrimJoinView(discord.ui.View):
 
         removed = db.remove_scrim_participant(self.session_code, user_id)
         if removed:
-            await update_scrim_message(interaction, self.session_code)
             await interaction.response.send_message("참여를 취소했습니다.", ephemeral=True)
+            asyncio.create_task(update_scrim_message(interaction, self.session_code))
         else:
             await interaction.response.send_message("참여 중이 아닙니다.", ephemeral=True)
 
@@ -1753,18 +1799,54 @@ class ScrimJoinView(discord.ui.View):
 
 
 async def update_scrim_message(interaction: discord.Interaction, session_code: str):
-    """모집 메시지의 참여자 목록 갱신"""
-    session = db.get_scrim_session(session_code)
-    if not session:
-        return
-    participants = db.get_scrim_participants(session_code)
-    cancelled = db.get_scrim_cancelled(session_code)
+    """
+    모집 메시지의 참여자 목록 갱신 — 디바운싱 + 락 적용
 
-    embed = build_scrim_embed(session, participants, cancelled=cancelled)
+    동시성 처리:
+      1. 이미 update 예약/진행 중이면 새 호출 무시 (그 update가 최신 상태 반영)
+      2. 짧은 디바운싱(0.3초)으로 빠른 연속 클릭을 한 번에 합침
+      3. 세션별 Lock으로 race condition 방지
+      4. Lock 안에서 최신 DB 조회 → 마지막 update가 모든 변경 반영
+    """
+    # 이미 진행 중이면 그 진행 중인 update가 최신 상태 반영함
+    if SESSION_UPDATE_PENDING.get(session_code):
+        return
+    SESSION_UPDATE_PENDING[session_code] = True
+
+    lock = SESSION_UPDATE_LOCKS.setdefault(session_code, asyncio.Lock())
+    channel = interaction.channel
+    message_id_for_fetch = interaction.message.id if interaction.message else None
+
     try:
-        await interaction.message.edit(embed=embed)
-    except Exception as e:
-        print(f"메시지 갱신 실패: {e}")
+        async with lock:
+            # 짧은 디바운싱 — 빠른 연속 클릭을 한 번에 합침
+            await asyncio.sleep(0.3)
+
+            session = db.get_scrim_session(session_code)
+            if not session:
+                return
+            participants = db.get_scrim_participants(session_code)
+            cancelled = db.get_scrim_cancelled(session_code)
+            embed = build_scrim_embed(session, participants, cancelled=cancelled)
+
+            # 가능하면 메시지를 fresh fetch (stale message 방지)
+            target_msg = None
+            try:
+                msg_id = session.get("message_id") or message_id_for_fetch
+                if msg_id and channel:
+                    target_msg = await channel.fetch_message(msg_id)
+            except Exception:
+                pass
+
+            try:
+                if target_msg:
+                    await target_msg.edit(embed=embed)
+                elif interaction.message:
+                    await interaction.message.edit(embed=embed)
+            except Exception as e:
+                print(f"메시지 갱신 실패: {e}")
+    finally:
+        SESSION_UPDATE_PENDING.pop(session_code, None)
 
 
 async def finalize_scrim_session(channel, session_code: str, forced_by: str = None):
@@ -3881,6 +3963,11 @@ PENDING_REPLAY_LINKS = {}    # {channel_id: session_code}
 FORCE_REPLAY_LINKS  = set()  # 강제 등록 대기 중인 channel_id (검증 스킵)
 SPECIAL_SESSIONS    = set()  # 특별내전 세션 코드 (리플레이 등록 금지)
 
+# ===== 임베드 갱신 동시성 제어 =====
+# 여러 명이 빠르게 ✋/❌ 클릭 시 race condition + rate limit 방지
+SESSION_UPDATE_LOCKS   = {}   # {session_code: asyncio.Lock}
+SESSION_UPDATE_PENDING = {}   # {session_code: True} — 대기 중인 update 마킹
+
 
 async def auto_expire_special_session(session_code: str, channel):
     """특별내전 세션을 1시간 후 자동 파기"""
@@ -4028,6 +4115,8 @@ async def cmd_game_time(ctx, *, args: str = ""):
       !게임시간 30           → 최근 30일
       !게임시간 월           → 월별 통계
       !게임시간 2026-06      → 특정 월 통계
+
+    _(개인 통계는 !전적 명령어에서 확인)_
     """
     from datetime import datetime, timedelta
 
@@ -4055,7 +4144,8 @@ async def cmd_game_time(ctx, *, args: str = ""):
                 "  `!게임시간` (전체)\n"
                 "  `!게임시간 7` (최근 N일)\n"
                 "  `!게임시간 월` (월별 통계)\n"
-                "  `!게임시간 2026-06` (특정 월)"
+                "  `!게임시간 2026-06` (특정 월)\n"
+                "_(개인 통계는 `!전적 닉` 에서 확인 가능)_"
             )
             return
 

@@ -201,6 +201,7 @@ CHAMPION_KR = {
     "yuumi": "유미",
     # Z
     "zac": "자크",
+    "zaahen": "자헨",
     "zed": "제드",
     "zeri": "제리",
     "ziggs": "직스",
