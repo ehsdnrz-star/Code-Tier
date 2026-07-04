@@ -242,6 +242,14 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    # 안전장치: 기존 데이터 중 status가 NULL/빈값인 것 → 'active'로 채움
+    # SQLite ALTER TABLE의 DEFAULT는 새 INSERT에만 적용, 기존 행은 NULL로 남을 수 있음
+    c.execute("""
+        UPDATE scrim_participants
+        SET status = 'active'
+        WHERE status IS NULL OR status = ''
+    """)
+
     conn.commit()
     conn.close()
 
@@ -1370,20 +1378,22 @@ def add_scrim_participant(session_code: str, discord_id: str,
 
         current = c.execute("""
             SELECT COUNT(*) FROM scrim_participants
-            WHERE session_code = ? AND status = 'active'
+            WHERE session_code = ?
+              AND (status = 'active' OR status IS NULL)
         """, (session_code,)).fetchone()[0]
 
         if current >= max_players and not force:
             return {"success": False, "reason": "정원 초과",
                     "current_count": current, "max_players": max_players}
 
-        # 중복 체크 — status에 따라 다르게 처리
+        # 중복 체크 — status에 따라 다르게 처리 (NULL도 active로 취급)
         already = c.execute("""
             SELECT status FROM scrim_participants
             WHERE session_code = ? AND discord_id = ?
         """, (session_code, discord_id)).fetchone()
         if already:
-            if already[0] == 'active':
+            current_status = already[0] or 'active'  # NULL → active
+            if current_status == 'active':
                 return {"success": False, "reason": "이미 참여 중",
                         "current_count": current, "max_players": max_players}
             # 취소했던 사람 → 다시 참여 (status를 active로 부활)
@@ -1461,11 +1471,12 @@ def remove_scrim_participant(session_code: str, discord_id: str) -> bool:
     """참여 취소 — 행 삭제하지 않고 status='cancelled'로 변경 (취소자 명단에 남김)"""
     conn = get_conn()
     c = conn.cursor()
-    # 활성 참여 중인 사람만 취소 가능
+    # 활성 참여 중인 사람만 취소 가능 (NULL status도 active로 취급)
     c.execute("""
         UPDATE scrim_participants
         SET status = 'cancelled', cancelled_at = ?
-        WHERE session_code = ? AND discord_id = ? AND status = 'active'
+        WHERE session_code = ? AND discord_id = ?
+          AND (status = 'active' OR status IS NULL)
     """, (datetime.now().isoformat(), session_code, discord_id))
     changed = c.rowcount > 0
 
@@ -1501,13 +1512,14 @@ def get_scrim_cancelled(session_code: str) -> List[dict]:
 
 
 def get_scrim_participants(session_code: str) -> List[dict]:
-    """참여자 목록 (참가 순서대로) — status='active' 만"""
+    """참여자 목록 (참가 순서대로) — status='active' 만 (NULL도 active로 취급)"""
     conn = get_conn()
     c = conn.cursor()
     rows = c.execute("""
         SELECT discord_id, discord_name, joined_at, joined_by
         FROM scrim_participants
-        WHERE session_code = ? AND status = 'active'
+        WHERE session_code = ?
+          AND (status = 'active' OR status IS NULL)
         ORDER BY joined_at ASC
     """, (session_code,)).fetchall()
     conn.close()

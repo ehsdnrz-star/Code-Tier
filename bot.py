@@ -1723,62 +1723,102 @@ class ScrimJoinView(discord.ui.View):
                        custom_id="scrim_join", row=0)
     async def join_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         user_id = str(interaction.user.id)
+        display_name = interaction.user.display_name or interaction.user.name
+        click_time = time.time()
 
         # 쿨다운 체크 — 3초 안 됐으면 거부
         remaining = self._check_cooldown(user_id)
         if remaining:
-            await interaction.response.send_message(
-                f"⏳ **{remaining:.1f}초** 후에 다시 시도해주세요. _(연타 방지)_",
-                ephemeral=True
-            )
+            try:
+                await interaction.response.send_message(
+                    f"⏳ **{remaining:.1f}초** 후에 다시 시도해주세요. _(연타 방지)_",
+                    ephemeral=True
+                )
+            except Exception as e:
+                print(f"[JOIN-COOLDOWN] {display_name}: 응답 실패 - {e}")
             return
         self._set_cooldown(user_id)
 
-        display_name = interaction.user.display_name or interaction.user.name
+        # 응답 defer — 3초 제한 회피, 최대 15분까지 응답 가능
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception as e:
+            print(f"[JOIN-DEFER] {display_name}: defer 실패 - {e}")
+            return
 
+        # DB 참여 처리
         result = db.add_scrim_participant(
             session_code=self.session_code,
             discord_id=user_id,
             discord_name=display_name
         )
+        elapsed = time.time() - click_time
+        print(f"[JOIN] {display_name} ({user_id}) → {result.get('success')} "
+              f"count={result.get('current_count', '?')}/{result.get('max_players', '?')} "
+              f"elapsed={elapsed*1000:.0f}ms")
 
         if result["success"]:
-            # interaction 응답을 먼저 보내고 (3초 제한 회피) update는 백그라운드로
-            await interaction.response.send_message(
-                f"✅ 참여 완료! ({result['current_count']}/{result['max_players']})",
-                ephemeral=True
-            )
+            # 백그라운드 임베드 갱신 (블록 안 함)
             asyncio.create_task(update_scrim_message(interaction, self.session_code))
-            # 정원 다 차면 자동 마감 처리
+            # followup으로 응답
+            try:
+                await interaction.followup.send(
+                    f"✅ 참여 완료! ({result['current_count']}/{result['max_players']})",
+                    ephemeral=True
+                )
+            except Exception as e:
+                print(f"[JOIN-FOLLOWUP] {display_name}: {e}")
+            # 정원 다 차면 자동 마감
             if result.get("is_full"):
                 await finalize_scrim_session(interaction.channel, self.session_code)
         else:
-            await interaction.response.send_message(
-                f"❌ {result.get('reason', '참여 실패')}",
-                ephemeral=True
-            )
+            try:
+                await interaction.followup.send(
+                    f"❌ {result.get('reason', '참여 실패')}",
+                    ephemeral=True
+                )
+            except Exception as e:
+                print(f"[JOIN-FOLLOWUP-FAIL] {display_name}: {e}")
 
     @discord.ui.button(label="❌ 참여 취소", style=discord.ButtonStyle.secondary,
                        custom_id="scrim_leave", row=2)
     async def leave_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         user_id = str(interaction.user.id)
+        display_name = interaction.user.display_name or interaction.user.name
 
         # 쿨다운 체크
         remaining = self._check_cooldown(user_id)
         if remaining:
-            await interaction.response.send_message(
-                f"⏳ **{remaining:.1f}초** 후에 다시 시도해주세요. _(연타 방지)_",
-                ephemeral=True
-            )
+            try:
+                await interaction.response.send_message(
+                    f"⏳ **{remaining:.1f}초** 후에 다시 시도해주세요. _(연타 방지)_",
+                    ephemeral=True
+                )
+            except Exception as e:
+                print(f"[LEAVE-COOLDOWN] {display_name}: {e}")
             return
         self._set_cooldown(user_id)
 
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception as e:
+            print(f"[LEAVE-DEFER] {display_name}: {e}")
+            return
+
         removed = db.remove_scrim_participant(self.session_code, user_id)
+        print(f"[LEAVE] {display_name} ({user_id}) → removed={removed}")
+
         if removed:
-            await interaction.response.send_message("참여를 취소했습니다.", ephemeral=True)
             asyncio.create_task(update_scrim_message(interaction, self.session_code))
+            try:
+                await interaction.followup.send("참여를 취소했습니다.", ephemeral=True)
+            except Exception as e:
+                print(f"[LEAVE-FOLLOWUP] {display_name}: {e}")
         else:
-            await interaction.response.send_message("참여 중이 아닙니다.", ephemeral=True)
+            try:
+                await interaction.followup.send("참여 중이 아닙니다.", ephemeral=True)
+            except Exception as e:
+                print(f"[LEAVE-FOLLOWUP-FAIL] {display_name}: {e}")
 
     # ───── Row 2: 참여 취소 (좌) + 모집마감 (우) ─────
     # 참여하기와 분리해 잘못 클릭 방지
@@ -1824,9 +1864,11 @@ async def update_scrim_message(interaction: discord.Interaction, session_code: s
 
             session = db.get_scrim_session(session_code)
             if not session:
+                print(f"[UPDATE-SKIP] {session_code}: 세션 없음")
                 return
             participants = db.get_scrim_participants(session_code)
             cancelled = db.get_scrim_cancelled(session_code)
+            print(f"[UPDATE] {session_code}: 참여 {len(participants)}명 / 취소 {len(cancelled)}명")
             embed = build_scrim_embed(session, participants, cancelled=cancelled)
 
             # 가능하면 메시지를 fresh fetch (stale message 방지)
@@ -1835,8 +1877,8 @@ async def update_scrim_message(interaction: discord.Interaction, session_code: s
                 msg_id = session.get("message_id") or message_id_for_fetch
                 if msg_id and channel:
                     target_msg = await channel.fetch_message(msg_id)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[UPDATE-FETCH] {session_code}: fetch 실패 - {e}")
 
             try:
                 if target_msg:
@@ -1844,7 +1886,7 @@ async def update_scrim_message(interaction: discord.Interaction, session_code: s
                 elif interaction.message:
                     await interaction.message.edit(embed=embed)
             except Exception as e:
-                print(f"메시지 갱신 실패: {e}")
+                print(f"[UPDATE-EDIT] {session_code}: edit 실패 - {e}")
     finally:
         SESSION_UPDATE_PENDING.pop(session_code, None)
 
