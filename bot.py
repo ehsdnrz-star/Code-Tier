@@ -3012,16 +3012,6 @@ async def cmd_team(ctx, *, args: str = ""):
                     view=select_view
                 )
 
-            # 🚫 오늘의 글로벌밴 자동 첨부 (특별내전 제외)
-            if not is_special:
-                try:
-                    bans_info = await ensure_today_bans()
-                    if bans_info.get("mode") != "none" and bans_info.get("champions"):
-                        ban_embed = build_global_bans_embed(bans_info)
-                        await ctx.send(embed=ban_embed)
-                except Exception as e:
-                    print(f"[TEAM-BAN-EMBED] 글로벌밴 첨부 실패: {e}")
-
         else:
             # ===== 20명 — 균형 잡힌 두 게임 분할 + 세션 자동 분리 =====
             game1_players, game2_players = split_20_to_two_balanced_games(players)
@@ -3073,6 +3063,15 @@ async def cmd_team(ctx, *, args: str = ""):
                                             label=f"🏟️ {label}")
                 embed.title = f"🏟️ {label} — `{room_code}`"
                 await ctx.send(embed=embed)
+
+            # 🚫 오늘의 글로벌밴 자동 첨부 (20명 두 게임 모두에 공통 적용)
+            try:
+                bans_info = await ensure_today_bans()
+                if bans_info.get("mode") != "none" and bans_info.get("champions"):
+                    ban_embed = build_global_bans_embed(bans_info)
+                    await ctx.send(embed=ban_embed)
+            except Exception as e:
+                print(f"[TEAM20-BAN-EMBED] 글로벌밴 첨부 실패: {e}")
     except ValueError as e:
         await ctx.send(f"❌ {e}")
         return
@@ -3558,6 +3557,15 @@ class TeamSelectView(discord.ui.View):
             # 선택된 팀 구성 임베드로 다시 표시
             embed = self._build_final_embed(option_data, option_num, interaction.user.id)
             await interaction.channel.send(embed=embed)
+
+            # 🚫 오늘의 글로벌밴 자동 첨부 (최종 확정 이후)
+            try:
+                bans_info = await ensure_today_bans()
+                if bans_info.get("mode") != "none" and bans_info.get("champions"):
+                    ban_embed = build_global_bans_embed(bans_info)
+                    await interaction.channel.send(embed=ban_embed)
+            except Exception as e:
+                print(f"[SELECT-BAN-EMBED] 글로벌밴 첨부 실패: {e}")
 
         return callback
 
