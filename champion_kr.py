@@ -228,3 +228,50 @@ def to_korean(champion_name: str) -> str:
     # 소문자 + 공백 제거로 정규화
     key = champion_name.lower().replace(" ", "").replace("_", "").replace("'", "")
     return CHAMPION_KR.get(key, champion_name)  # 폴백: 영어 원본
+
+
+# 한글 → 영문 역변환 매핑
+_KR_TO_EN = None
+
+def _build_reverse_map():
+    global _KR_TO_EN
+    _KR_TO_EN = {}
+    for en_key, kr in CHAMPION_KR.items():
+        # 한글 정규화 (공백 제거)
+        kr_norm = kr.replace(" ", "")
+        _KR_TO_EN[kr_norm] = en_key
+
+
+def to_english(champion_input: str) -> str:
+    """
+    챔피언 한글/영문 입력을 영문 정규화 키로 변환
+    - 한글 입력: "자헨" → "zaahen"
+    - 영문 입력: "Zaahen" → "zaahen"
+    - 매핑 없으면 정규화된 원본 반환
+
+    예:
+      to_english("자헨")     → "zaahen"
+      to_english("미스 포츈") → "missfortune"
+      to_english("Aatrox")   → "aatrox"
+      to_english("Miss Fortune") → "missfortune"
+    """
+    if not champion_input:
+        return ""
+
+    # 공백 제거 + 소문자
+    normalized = champion_input.strip().replace(" ", "").replace("_", "").replace("'", "")
+
+    # 이미 영문 매핑에 있으면 그대로
+    en_key = normalized.lower()
+    if en_key in CHAMPION_KR:
+        return en_key
+
+    # 한글이면 역변환
+    global _KR_TO_EN
+    if _KR_TO_EN is None:
+        _build_reverse_map()
+    if normalized in _KR_TO_EN:
+        return _KR_TO_EN[normalized]
+
+    # 매핑 없음 → 정규화만 해서 반환
+    return en_key

@@ -5,6 +5,7 @@ db.py — 데이터베이스 스키마 및 CRUD 함수
 import sqlite3
 from datetime import datetime
 from typing import Optional, List, Tuple
+import json
 from config import DB_PATH, DEFAULT_RATING
 
 
@@ -193,6 +194,19 @@ def init_db():
             team_data_json  TEXT,
             selected_by     TEXT,
             selected_at     TEXT
+        )
+    """)
+
+    # ===== 오늘의 글로벌 밴 (전날 마지막 경기 챔피언 10개 or 수동) =====
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS global_bans (
+            date              TEXT PRIMARY KEY,
+            mode              TEXT,
+            champions         TEXT,
+            source_match_id   TEXT,
+            set_by_id         TEXT,
+            set_by_name       TEXT,
+            set_at            TEXT
         )
     """)
 
@@ -2595,3 +2609,85 @@ def get_recent_update_logs(days: int = 7, limit: int = 100) -> List[dict]:
             "updated_at": r[7],
         } for r in rows
     ]
+
+
+# ===================================================================
+# 글로벌 밴 관리
+# ===================================================================
+
+def get_global_bans(date_str: str) -> Optional[dict]:
+    """특정 날짜의 글로벌 밴 조회 (없으면 None)"""
+    conn = get_conn()
+    c = conn.cursor()
+    row = c.execute("""
+        SELECT date, mode, champions, source_match_id, set_by_id, set_by_name, set_at
+        FROM global_bans WHERE date = ?
+    """, (date_str,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {
+        "date": row[0], "mode": row[1],
+        "champions": json.loads(row[2]) if row[2] else [],
+        "source_match_id": row[3], "set_by_id": row[4],
+        "set_by_name": row[5], "set_at": row[6],
+    }
+
+
+def set_global_bans(date_str: str, mode: str, champions: list,
+                    source_match_id: str = None,
+                    set_by_id: str = None, set_by_name: str = None) -> bool:
+    """글로벌 밴 저장/덮어쓰기"""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("""
+        INSERT OR REPLACE INTO global_bans
+        (date, mode, champions, source_match_id, set_by_id, set_by_name, set_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (date_str, mode, json.dumps(champions, ensure_ascii=False),
+          source_match_id, set_by_id, set_by_name, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    return True
+
+
+def get_last_match_champions(days_lookback: int = 7) -> Optional[dict]:
+    """
+    최근 N일 안의 마지막 매치를 찾아서 챔피언 10개 추출
+    반환: {"match_id": ..., "played_at": ..., "champions": [...]} 또는 None
+    """
+    from datetime import timedelta
+    cutoff = (datetime.now() - timedelta(days=days_lookback)).isoformat()
+
+    conn = get_conn()
+    c = conn.cursor()
+    # 최근 매치 하나
+    match = c.execute("""
+        SELECT match_id, played_at
+        FROM matches
+        WHERE played_at >= ? AND played_at < ?
+        ORDER BY played_at DESC
+        LIMIT 1
+    """, (cutoff, datetime.now().isoformat())).fetchone()
+
+    if not match:
+        conn.close()
+        return None
+
+    match_id, played_at = match
+    # 그 매치의 챔피언 10개
+    rows = c.execute("""
+        SELECT champion FROM match_players
+        WHERE match_id = ? AND champion IS NOT NULL AND champion != ''
+    """, (match_id,)).fetchall()
+    conn.close()
+
+    champs = [r[0] for r in rows if r[0]]
+    if not champs:
+        return None
+
+    return {
+        "match_id": match_id,
+        "played_at": played_at,
+        "champions": champs,
+    }
