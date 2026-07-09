@@ -199,6 +199,7 @@ CHAMPION_KR = {
     "yone": "요네",
     "yorick": "요릭",
     "yuumi": "유미",
+    "yunara": "유나라",
     # Z
     "zac": "자크",
     "zaahen": "자헨",
