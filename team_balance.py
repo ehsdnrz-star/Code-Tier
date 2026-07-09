@@ -136,9 +136,13 @@ def assign_positions(team_members: List[dict], all_ratings: List[float] = None,
 
 
 def evaluate_team_split(blue_players: List[dict], red_players: List[dict],
-                        use_low_main_bonus: bool = True) -> dict:
+                        use_low_main_bonus: bool = True,
+                        prioritize_main: bool = False) -> dict:
     """
     두 팀의 구성을 평가 — 포지션 배율이 반영된 '유효 점수' 기준
+
+    prioritize_main: True 시 메인 포지션 배치 적합도 가중치 강화
+                     (20/30명 내전용 — 점수차보다 메인 배치를 우선)
     """
     all_ratings = [p["rating"] for p in blue_players + red_players]
     blue_assign = assign_positions(blue_players, all_ratings, use_low_main_bonus)
@@ -169,9 +173,15 @@ def evaluate_team_split(blue_players: List[dict], red_players: List[dict],
     # - 양 팀 포지션 배치 적합도 (배율 합)
     # - 유효 점수 차이가 작을수록 좋음
     position_score = blue_assign["score"] + red_assign["score"]
-    diff_penalty = effective_diff / 50.0   # 50점 차이당 -1점
 
-    total_score = position_score - diff_penalty
+    if prioritize_main:
+        # 20/30명 내전: 메인 배치 최대화 우선
+        # position_score를 3배로 강화 + diff_penalty 완화
+        diff_penalty = effective_diff / 100.0
+        total_score = position_score * 3.0 - diff_penalty
+    else:
+        diff_penalty = effective_diff / 50.0
+        total_score = position_score - diff_penalty
 
     # 유효 점수 더 높은 쪽을 블루(강팀), 낮은 쪽을 레드로 일관성있게 표시
     if blue_effective < red_effective:
@@ -197,7 +207,8 @@ def evaluate_team_split(blue_players: List[dict], red_players: List[dict],
 def auto_balance(players: List[dict], top_n: int = 3,
                  use_low_main_bonus: bool = True,
                  exclude_splits: Optional[set] = None,
-                 forbid_off: bool = False) -> List[dict]:
+                 forbid_off: bool = False,
+                 prioritize_main: bool = False) -> List[dict]:
     """
     10명을 받아 최적 5:5 조합 top_n개 반환
     use_low_main_bonus: 점수 낮은 사람 메인 우선 알고리즘 적용 여부
@@ -231,7 +242,8 @@ def auto_balance(players: List[dict], top_n: int = 3,
         blue_team = [players[i] for i in blue_idx]
         red_team  = [players[i] for i in red_set]
 
-        evaluation = evaluate_team_split(blue_team, red_team, use_low_main_bonus)
+        evaluation = evaluate_team_split(blue_team, red_team,
+                                          use_low_main_bonus, prioritize_main)
         if evaluation:
             # 비등록 포지션 검사 (forbid_off=True일 때)
             if forbid_off:
@@ -266,6 +278,23 @@ def get_red_split_key(result: dict) -> frozenset:
         if p and isinstance(p, dict):
             names.append(p.get("riot_name", ""))
     return frozenset(names)
+
+
+def split_by_rating_tier(players: List[dict], num_groups: int) -> List[List[dict]]:
+    """
+    N명(20 또는 30)을 점수 상위/중위/하위 그룹으로 분할
+
+    20명 → 상위 10 / 하위 10 (num_groups=2)
+    30명 → 상위 10 / 중위 10 / 하위 10 (num_groups=3)
+
+    비슷한 점수대끼리 매칭되어 각 그룹 내부에서 밸런스 짜기 쉬움
+    """
+    expected = num_groups * 10
+    if len(players) != expected:
+        raise ValueError(f"정확히 {expected}명이 필요합니다. (입력: {len(players)}명)")
+
+    sorted_players = sorted(players, key=lambda p: p["rating"], reverse=True)
+    return [sorted_players[i*10:(i+1)*10] for i in range(num_groups)]
 
 
 def split_20_to_two_balanced_games(players: List[dict]):

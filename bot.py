@@ -27,7 +27,7 @@ from config import (
 )
 import db
 from rating import calculate_rating_change
-from team_balance import auto_balance, get_player_positions, split_20_to_two_balanced_games
+from team_balance import auto_balance, get_player_positions, split_20_to_two_balanced_games, split_by_rating_tier
 from rofl_handler import (
     is_parser_available, parse_rofl_file, extract_match_info,
     download_attachment, cleanup_temp_file, normalize_riot_position
@@ -1939,10 +1939,23 @@ async def finalize_scrim_session(channel, session_code: str, forced_by: str = No
         return
 
     # ============== Case 2: 10명 이상 → 분기별 처리 ==============
-    if count == 20:
+    if count == 30:
         playing = participants
         stack = []
         extra = []
+    elif 26 <= count <= 29:
+        # 20명 참여 + 21~29번 파기
+        playing = participants[:20]
+        stack = []
+        extra = participants[20:]
+        db.remove_extra_participants(session_code, 20)
+    elif 20 <= count <= 25:
+        # 20명 참여 + 21~25번 스택 (표시용, DB에서는 파기)
+        playing = participants[:20]
+        stack = participants[20:]
+        extra = []
+        if count > 20:
+            db.remove_extra_participants(session_code, 20)
     elif 16 <= count <= 19:
         playing = participants[:10]
         stack = []
@@ -1975,19 +1988,24 @@ async def finalize_scrim_session(channel, session_code: str, forced_by: str = No
             print(f"메시지 갱신 실패: {e}")
 
     # 안내 메시지
-    if count == 20:
+    if count == 30:
+        await channel.send(
+            f"🎉 `{session_code}` 모집 완료 — **30명 전원 참여!**\n"
+            f"`!팀짜기 #{session_code}` 으로 세 게임 자동 분리를 진행해주세요."
+        )
+    elif count == 20:
         await channel.send(
             f"🎉 `{session_code}` 모집 완료 — **20명 전원 참여!**\n"
-            f"`!팀짜기 #{session_code}` 으로 4팀 균등 분배를 진행해주세요."
+            f"`!팀짜기 #{session_code}` 으로 두 게임 자동 분리를 진행해주세요."
         )
-    elif 10 <= count <= 15 and stack:
+    elif (20 <= count <= 25 or 10 <= count <= 15) and stack:
         stack_mentions = " ".join(f"<@{p['discord_id']}>" for p in stack)
         await channel.send(
             f"🎉 `{session_code}` 모집 완료 — **{len(playing)}명 참여 / {len(stack)}명 스택**\n"
             f"📌 **스택**: {stack_mentions}\n"
             f"`!팀짜기 #{session_code}` 으로 진행해주세요."
         )
-    elif extra:  # 16~19명 — 파기된 인원
+    elif extra:  # 16~19명, 26~29명 — 파기된 인원
         extra_mentions = " ".join(f"<@{p['discord_id']}>" for p in extra)
         await channel.send(
             f"🎉 `{session_code}` 모집 완료 — **{len(playing)}명 참여 / {len(extra)}명 파기**\n"
@@ -2135,8 +2153,8 @@ async def cmd_scrim_start(ctx, *, args: str = ""):
     # 멘션된 사용자 추출
     auto_members = ctx.message.mentions or []
 
-    # 무조건 max 20명 (사용자 요구사항)
-    MAX_PLAYERS = 20
+    # 무조건 max 30명 (10/20/30명 자동 분할 지원)
+    MAX_PLAYERS = 30
 
     # 세션 생성
     success = db.create_scrim_session(
@@ -2759,9 +2777,12 @@ async def cmd_team(ctx, *, args: str = ""):
 
     # 인원수별 처리 기준:
     #  - 정확히 10명          → !팀짜기 진행
-    #  - 11~15명             → 1~10번만, 11~15번은 스택 표기
+    #  - 11~15명             → 1~10번만 (11~15번은 스택)
     #  - 16~19명             → 모집마감 시점에 11번 이후 파기되어 10명만 남음
-    #  - 정확히 20명          → 20명 4팀 분배
+    #  - 정확히 20명          → 두 게임 분할
+    #  - 21~25명             → 20명만 (21~25번은 스택)
+    #  - 26~29명             → 모집마감 시점에 21번 이후 파기되어 20명만 남음
+    #  - 정확히 30명          → 세 게임 분할
     if total_count < 10:
         await ctx.send(
             f"❌ 팀짜기는 **최소 10명**이 필요합니다.\n"
@@ -2769,16 +2790,19 @@ async def cmd_team(ctx, *, args: str = ""):
         )
         return
 
-    if total_count == 20:
+    if total_count == 30:
         participants = all_participants
         stack_or_extra = []
+    elif 20 <= total_count <= 25:
+        # 20명 → 그대로 / 21~25명 → 처음 20명 + 스택
+        participants = all_participants[:20]
+        stack_or_extra = all_participants[20:]
     elif 10 <= total_count <= 15:
         # 10명 → 그대로 / 11~15명 → 처음 10명 + 스택
         participants = all_participants[:10]
         stack_or_extra = all_participants[10:]
     else:
-        # 16~19명은 이미 모집마감 시 파기되었으니 도달 불가
-        # 21명+ 도 이론적으로 발생 안 함 (모집 한도 20)
+        # 16~19명, 26~29명은 이미 모집마감 시 파기되었으니 도달 불가
         await ctx.send(
             f"❌ 예상치 못한 인원수: **{total_count}명**\n"
             f"모집마감을 다시 진행해주세요."
@@ -3013,43 +3037,74 @@ async def cmd_team(ctx, *, args: str = ""):
                 )
 
         else:
-            # ===== 20명 — 균형 잡힌 두 게임 분할 + 세션 자동 분리 =====
-            game1_players, game2_players = split_20_to_two_balanced_games(players)
+            # ===== 20명 또는 30명 — 점수 상위/중위/하위로 그룹 분할 =====
+            # - 비슷한 점수대끼리 매칭 → 각 그룹 안에서 밸런스
+            # - 20/30명은 메인 배치 최대화 우선 (prioritize_main=True)
+            # - 저점수자 메인 우선 보너스 삭제 (use_low_main_bonus=False)
+            num_players = len(players)
+            num_groups = 2 if num_players == 20 else 3  # 20→2게임, 30→3게임
 
-            # 게임2 참가자들의 discord_id (새 세션으로 이동될 인원)
-            game2_discord_ids = [p["discord_id"] for p in game2_players if p.get("discord_id")]
+            groups = split_by_rating_tier(players, num_groups)  # [상위10, (중위10,) 하위10]
+            group_labels = ["1번방 (상위)", "2번방 (하위)"] if num_groups == 2 else \
+                           ["1번방 (상위)", "2번방 (중위)", "3번방 (하위)"]
 
-            # 세션 분리 — 새 세션 코드 자동 생성
-            new_session_code = db.split_session_for_20_players(
-                session_code, game2_discord_ids, str(ctx.author.id)
-            )
+            # 각 그룹의 discord_id 목록
+            group_discord_ids = [
+                [p["discord_id"] for p in g if p.get("discord_id")]
+                for g in groups
+            ]
 
-            if not new_session_code:
-                await ctx.send(
-                    "❌ 세션 분리 실패 — 두 번째 세션을 생성할 수 없습니다.\n"
-                    "기존 세션으로 진행하거나 운영자에게 문의해주세요."
+            # 세션 분리 — 첫 그룹은 원본에 유지, 나머지 그룹은 새 세션으로 이동
+            # 30명이면 두 번 분리 필요
+            all_session_codes = [session_code]
+
+            # 원본에서 그룹2+3의 인원을 새 세션1로 이동
+            remaining_to_move = []
+            for g_ids in group_discord_ids[1:]:
+                remaining_to_move.extend(g_ids)
+
+            if remaining_to_move:
+                new_code_1 = db.split_session_for_20_players(
+                    session_code, remaining_to_move, str(ctx.author.id)
                 )
-                return
+                if not new_code_1:
+                    await ctx.send("❌ 세션 분리 실패 — 새 세션을 생성할 수 없습니다.")
+                    return
+                all_session_codes.append(new_code_1)
+
+            # 30명이면 새 세션1에서 그룹3을 다시 새 세션2로 분리
+            if num_groups == 3 and len(all_session_codes) == 2:
+                new_code_2 = db.split_session_for_20_players(
+                    all_session_codes[1], group_discord_ids[2], str(ctx.author.id)
+                )
+                if not new_code_2:
+                    await ctx.send("❌ 세션 분리 실패 — 3번방 세션 생성 실패.")
+                    return
+                all_session_codes.append(new_code_2)
 
             # 평균 점수 계산
-            g1_avg = sum(p["rating"] for p in game1_players) / 10
-            g2_avg = sum(p["rating"] for p in game2_players) / 10
+            group_avgs = [sum(p["rating"] for p in g) / 10 for g in groups]
 
-            await ctx.send(
-                f"⚖️ **20명 균형 분배 — 세션 자동 분리**\n"
-                f"🏟️ **1번방**: `{session_code}` (평균 ⭐{g1_avg:.0f})\n"
-                f"🏟️ **2번방**: `{new_session_code}` (평균 ⭐{g2_avg:.0f})\n\n"
-                f"_리플레이 등록은 각 방의 세션 코드에 맞춰 진행해주세요:_\n"
-                f"  `!리플레이등록 #{session_code}`\n"
-                f"  `!리플레이등록 #{new_session_code}`"
-            )
+            # 알림 메시지 조립
+            msg_lines = [f"⚖️ **{num_players}명 균형 분배 — 세션 자동 분리**"]
+            for i, (label, code, avg) in enumerate(zip(group_labels, all_session_codes, group_avgs)):
+                emoji = ["🏟️", "🏟️", "🏟️"][i]
+                msg_lines.append(f"{emoji} **{label}**: `{code}` (평균 ⭐{avg:.0f})")
+            msg_lines.append("")
+            msg_lines.append("_리플레이 등록은 각 방의 세션 코드에 맞춰 진행해주세요:_")
+            for code in all_session_codes:
+                msg_lines.append(f"  `!리플레이등록 #{code}`")
+            await ctx.send("\n".join(msg_lines))
 
-            # 1번방 / 2번방 각각 베스트 1안 출력 + 각 세션에 저장
+            # 각 그룹별 팀 구성 (메인 우선 알고리즘)
             for room_num, (label, group, room_code) in enumerate(
-                [("1번방", game1_players, session_code),
-                 ("2번방", game2_players, new_session_code)], 1
+                zip(group_labels, groups, all_session_codes), 1
             ):
-                game_results = auto_balance(group, top_n=1, use_low_main_bonus=True)
+                game_results = auto_balance(
+                    group, top_n=1,
+                    use_low_main_bonus=False,  # 저점수자 메인 우선 보너스 삭제
+                    prioritize_main=True       # 메인 배치 최대화
+                )
                 if not game_results:
                     await ctx.send(f"❌ {label} 팀 구성 실패")
                     continue
@@ -3064,14 +3119,14 @@ async def cmd_team(ctx, *, args: str = ""):
                 embed.title = f"🏟️ {label} — `{room_code}`"
                 await ctx.send(embed=embed)
 
-            # 🚫 오늘의 글로벌밴 자동 첨부 (20명 두 게임 모두에 공통 적용)
+            # 🚫 오늘의 글로벌밴 자동 첨부 (모든 게임 공통)
             try:
                 bans_info = await ensure_today_bans()
                 if bans_info.get("mode") != "none" and bans_info.get("champions"):
                     ban_embed = build_global_bans_embed(bans_info)
                     await ctx.send(embed=ban_embed)
             except Exception as e:
-                print(f"[TEAM20-BAN-EMBED] 글로벌밴 첨부 실패: {e}")
+                print(f"[TEAM-MULTI-BAN-EMBED] 글로벌밴 첨부 실패: {e}")
     except ValueError as e:
         await ctx.send(f"❌ {e}")
         return
