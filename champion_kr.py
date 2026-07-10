@@ -95,6 +95,7 @@ CHAMPION_KR = {
     "leona": "레오나",
     "lillia": "릴리아",
     "lissandra": "리산드라",
+    "locke": "로크",
     "lucian": "루시안",
     "lulu": "룰루",
     "lux": "럭스",
