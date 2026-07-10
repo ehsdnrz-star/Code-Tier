@@ -2061,7 +2061,7 @@ def remove_extra_participants(session_code: str, keep_first_n: int) -> int:
 
 
 # ============================================================
-# 20명 내전 — 두 세션으로 분리
+# 20/30명 내전 — 여러 세션으로 분리
 # ============================================================
 
 def generate_next_session_code(base_code: str) -> Optional[str]:
@@ -2101,9 +2101,9 @@ def split_session_for_20_players(original_code: str,
                                  game2_discord_ids: List[str],
                                  created_by: str) -> Optional[str]:
     """
-    20명 세션을 두 세션으로 분리
-    - 원본 세션은 게임1 참가자만 유지 (game2의 인원 제거)
-    - 새 세션(다음 번호) 생성 후 게임2 참가자 이동
+    세션을 두 세션으로 분리 (20명/30명 내전 모두 사용)
+    - 원본 세션에서 지정한 참가자들을 새 세션으로 이동
+    - 30명 케이스는 이 함수를 두 번 호출하여 3개 세션으로 확장
     반환: 새 세션 코드 (실패 시 None)
     """
     # 1. 원본 세션 정보 + 게임2 참가자 정보 조회

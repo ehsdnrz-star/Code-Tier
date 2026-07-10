@@ -1897,7 +1897,9 @@ async def finalize_scrim_session(channel, session_code: str, forced_by: str = No
       < 10명  → 세션 파기 (취소)
      10~15명  → 1~10번 참여 + 11~15번 스택 표기
      16~19명  → 1~10번 참여 + 11~19번 무시
-     20명     → 20명 전원 참여 (4팀 균등)
+     20~25명  → 1~20번 참여 + 21~25번 스택 표기
+     26~29명  → 1~20번 참여 + 21~29번 무시
+     30명     → 30명 전원 참여 (3게임 자동 분할)
     """
     session = db.get_scrim_session(session_code)
     if not session:
@@ -2037,15 +2039,25 @@ def _make_disabled_view() -> discord.ui.View:
 def build_finalized_embed(session, playing, stack, extra, total, forced_by=None) -> discord.Embed:
     """마감 후 결과 임베드"""
     code = session["session_code"]
+    played = len(playing)
 
-    if len(playing) == 20:
-        title = f"🎉 내전 모집 마감 — `{code}` (20명 전원 참여)"
+    if played == 30:
+        title = f"🎉 내전 모집 마감 — `{code}` (30명 전원 참여)"
         color = 0x00CC88
-    elif stack:
-        title = f"🎉 내전 모집 마감 — `{code}` (참여 10명 + 스택 {len(stack)}명)"
+    elif played == 20:
+        if stack:
+            title = f"🎉 내전 모집 마감 — `{code}` (참여 20명 + 스택 {len(stack)}명)"
+        else:
+            title = f"🎉 내전 모집 마감 — `{code}` (20명 전원 참여)"
+        color = 0x00CC88
+    elif played == 10:
+        if stack:
+            title = f"🎉 내전 모집 마감 — `{code}` (참여 10명 + 스택 {len(stack)}명)"
+        else:
+            title = f"🎉 내전 모집 마감 — `{code}` (10명 전원 참여)"
         color = 0x00CC88
     else:
-        title = f"🎉 내전 모집 마감 — `{code}` (참여 {len(playing)}명)"
+        title = f"🎉 내전 모집 마감 — `{code}` (참여 {played}명)"
         color = 0x00CC88
 
     desc_lines = [f"총 신청 인원: **{total}명**"]
@@ -2130,7 +2142,7 @@ def build_scrim_embed(session: dict, participants: list, closed: bool = False,
 @staff_only()
 async def cmd_scrim_start(ctx, *, args: str = ""):
     """
-    !내전시작 #260522-01                  ← 빈 모집 시작 (최대 20명)
+    !내전시작 #260522-01                  ← 빈 모집 시작 (최대 30명)
     !내전시작 #260522-01 @닉1 @닉2 ...     ← 멘션된 인원 자동 1번부터 참가
     """
     args = args.strip()
@@ -2169,7 +2181,7 @@ async def cmd_scrim_start(ctx, *, args: str = ""):
 
     # 10초 카운트다운
     countdown_msg = await ctx.send(
-        f"⏳ **`{session_code}` 내전 모집 시작 10초 전... (최대 20명)**"
+        f"⏳ **`{session_code}` 내전 모집 시작 10초 전... (최대 30명)**"
     )
     await asyncio.sleep(10)
 
@@ -2194,7 +2206,7 @@ async def cmd_scrim_start(ctx, *, args: str = ""):
     view = ScrimJoinView(session_code)
 
     info_msg = (
-        f"🎮 **`{session_code}` 내전 모집 시작! (최대 20명)**\n"
+        f"🎮 **`{session_code}` 내전 모집 시작! (최대 30명)**\n"
         f"✋ **참여하기**: 누구나 클릭 가능\n"
         f"🔒 **모집마감**: `{ROLE_STAFF}` 또는 `{ROLE_MANAGER}` 이상\n"
         f"⏱️ {SCRIM_SESSION_TIMEOUT_MIN}분 안에 마감되지 않으면 자동 취소됩니다."
