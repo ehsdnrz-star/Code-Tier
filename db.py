@@ -2691,3 +2691,33 @@ def get_last_match_champions(days_lookback: int = 7) -> Optional[dict]:
         "played_at": played_at,
         "champions": champs,
     }
+
+
+# ===================================================================
+# 현재 활성 글로벌밴 (단일 상태 — 날짜 무관, 수동 변경까지 유지)
+# ===================================================================
+_CURRENT_BAN_KEY = "__current__"
+
+
+def get_current_global_bans() -> Optional[dict]:
+    """현재 활성화된 글로벌밴 (수동으로 변경/삭제 전까지 유지)"""
+    return get_global_bans(_CURRENT_BAN_KEY)
+
+
+def set_current_global_bans(mode: str, champions: list,
+                             source_match_id: str = None,
+                             set_by_id: str = None,
+                             set_by_name: str = None) -> bool:
+    """현재 글로벌밴 저장/덮어쓰기 (기존 것 있으면 교체)"""
+    return set_global_bans(_CURRENT_BAN_KEY, mode, champions,
+                            source_match_id, set_by_id, set_by_name)
+
+
+def clear_current_global_bans() -> bool:
+    """현재 글로벌밴 완전 삭제 (없음 상태)"""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("DELETE FROM global_bans WHERE date = ?", (_CURRENT_BAN_KEY,))
+    conn.commit()
+    conn.close()
+    return True

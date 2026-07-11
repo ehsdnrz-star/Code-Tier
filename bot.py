@@ -3133,8 +3133,8 @@ async def cmd_team(ctx, *, args: str = ""):
 
             # 🚫 오늘의 글로벌밴 자동 첨부 (모든 게임 공통)
             try:
-                bans_info = await ensure_today_bans()
-                if bans_info.get("mode") != "none" and bans_info.get("champions"):
+                bans_info = get_active_bans()
+                if bans_info and bans_info.get("mode") != "none" and bans_info.get("champions"):
                     ban_embed = build_global_bans_embed(bans_info)
                     await ctx.send(embed=ban_embed)
             except Exception as e:
@@ -3627,8 +3627,8 @@ class TeamSelectView(discord.ui.View):
 
             # 🚫 오늘의 글로벌밴 자동 첨부 (최종 확정 이후)
             try:
-                bans_info = await ensure_today_bans()
-                if bans_info.get("mode") != "none" and bans_info.get("champions"):
+                bans_info = get_active_bans()
+                if bans_info and bans_info.get("mode") != "none" and bans_info.get("champions"):
                     ban_embed = build_global_bans_embed(bans_info)
                     await interaction.channel.send(embed=ban_embed)
             except Exception as e:
@@ -4397,46 +4397,19 @@ async def cmd_game_time(ctx, *, args: str = ""):
 
 
 # ============================================================
-# 오늘의 글로벌 밴 (하이브리드: 자동 + 수동 오버라이드)
+# ============================================================
+# 글로벌 밴 (수동 설정 or !글로벌벤 자동 명령 실행 시에만 변경)
+# 저장된 밴은 다시 명령어 입력 전까지 계속 유지 (날짜 자동 초기화 X)
 # ============================================================
 
-def get_today_str() -> str:
-    """오늘 날짜 YYYY-MM-DD"""
-    return datetime.now().strftime("%Y-%m-%d")
 
-
-async def ensure_today_bans() -> dict:
+def get_active_bans() -> Optional[dict]:
     """
-    오늘의 글로벌밴을 가져오되, 없으면 자동으로 어제 마지막 경기 기준 세팅
-    반환: {"mode": ..., "champions": [...], ...} 또는 {"mode": "none"}
+    현재 활성화된 글로벌밴 조회
+    - 저장된 게 있으면 그대로 반환
+    - 없으면 None (자동 계산 절대 X)
     """
-    from champion_kr import to_korean
-    today = get_today_str()
-
-    # 이미 저장돼 있으면 그대로 반환
-    saved = db.get_global_bans(today)
-    if saved:
-        return saved
-
-    # 저장 안 됐으면 자동 시도
-    result = db.get_last_match_champions(days_lookback=7)
-    if not result or not result["champions"]:
-        return {"mode": "none", "champions": []}
-
-    # 저장
-    db.set_global_bans(
-        date_str=today,
-        mode="auto",
-        champions=result["champions"],
-        source_match_id=result["match_id"],
-        set_by_id="system",
-        set_by_name="자동",
-    )
-    return {
-        "mode": "auto",
-        "champions": result["champions"],
-        "source_match_id": result["match_id"],
-    }
+    return db.get_current_global_bans()
 
 
 def build_global_bans_embed(bans_info: dict) -> discord.Embed:
@@ -4447,8 +4420,8 @@ def build_global_bans_embed(bans_info: dict) -> discord.Embed:
 
     if mode == "none" or not champs:
         return discord.Embed(
-            title="🚫 오늘의 글로벌밴",
-            description="_설정된 밴 없음 — 오늘은 밴 없이 진행_",
+            title="🚫 글로벌밴",
+            description="_설정된 밴 없음_",
             color=0x666666,
         )
 
@@ -4458,15 +4431,17 @@ def build_global_bans_embed(bans_info: dict) -> discord.Embed:
 
     if mode == "manual":
         setter = bans_info.get("set_by_name", "운영진")
-        footer_text = f"수동 설정 (by {setter})"
+        set_at = bans_info.get("set_at", "")[:10]  # YYYY-MM-DD
+        footer_text = f"수동 설정 ({set_at} by {setter})"
         color = 0xE74C3C
-    else:  # auto
+    else:  # auto (수동으로 !글로벌벤 자동 실행)
         source = bans_info.get("source_match_id", "")
-        footer_text = f"자동 — 마지막 경기 {source[:12]}... 기준"
+        set_at = bans_info.get("set_at", "")[:10]
+        footer_text = f"자동 — {set_at} 최근 경기 {source[:12]}... 기준"
         color = 0xE67E22
 
     embed = discord.Embed(
-        title=f"🚫 오늘의 글로벌밴 ({len(champs)}개)",
+        title=f"🚫 글로벌밴 ({len(champs)}개)",
         description=f"**{banned_str}**",
         color=color,
     )
@@ -4478,56 +4453,62 @@ def build_global_bans_embed(bans_info: dict) -> discord.Embed:
 @staff_only()
 async def cmd_global_ban(ctx, *, args: str = ""):
     """
-    오늘의 글로벌 밴 관리 (하이브리드 자동 + 수동)
+    글로벌 밴 관리 (수동으로만 변경, 다시 입력 전까지 유지)
 
     사용법:
-      !글로벌벤                  → 오늘 밴 조회 (없으면 자동 세팅)
-      !글로벌벤 자동             → 자동 재계산 (전날 마지막 경기)
-      !글로벌벤 없음             → 오늘 밴 스킵
-      !글로벌벤 자헨 아리 야스오 ...  → 수동 설정 (10개)
+      !글로벌벤                  → 현재 밴 조회
+      !글로벌벤 자동             → 최근 등록된 리플레이 챔피언 10개로 설정
+      !글로벌벤 없음             → 현재 밴 완전 삭제 (없음 상태)
+      !글로벌벤 자헨 아리 야스오 ...  → 수동 설정 (챔피언 리스트)
+
+    ⚠️ 자동 초기화 없음. 위 명령을 다시 실행하기 전까지 계속 유지됩니다.
     """
     from champion_kr import to_english, to_korean
     args = (args or "").strip()
-    today = get_today_str()
 
     # 케이스 1: 조회 (인자 없음)
     if not args:
-        bans_info = await ensure_today_bans()
+        bans_info = get_active_bans()
+        if not bans_info:
+            await ctx.send(
+                "📭 현재 설정된 글로벌밴이 없습니다.\n\n"
+                "**설정 방법:**\n"
+                "  `!글로벌벤 자동` — 최근 등록된 리플레이 챔피언 10개로 자동 설정\n"
+                "  `!글로벌벤 자헨 아리 야스오 ...` — 수동으로 직접 입력"
+            )
+            return
         embed = build_global_bans_embed(bans_info)
         await ctx.send(embed=embed)
         return
 
-    # 케이스 2: 자동 재계산
+    # 케이스 2: 자동 — 마지막 등록된 리플레이의 챔피언 10개
     if args.lower() in ["자동", "auto"]:
-        result = db.get_last_match_champions(days_lookback=7)
+        # days_lookback=365로 확장 (사실상 시간 제한 없이 최근 등록된 리플레이)
+        result = db.get_last_match_champions(days_lookback=365)
         if not result or not result["champions"]:
             await ctx.send(
-                "❌ 자동 설정 실패 — 최근 7일 안에 경기 기록이 없습니다.\n"
+                "❌ 자동 설정 실패 — 등록된 리플레이 기록이 없습니다.\n"
                 "_수동으로 설정: `!글로벌벤 챔피언1 챔피언2 ...`_"
             )
             return
-        db.set_global_bans(
-            date_str=today, mode="auto",
+        db.set_current_global_bans(
+            mode="auto",
             champions=result["champions"],
             source_match_id=result["match_id"],
             set_by_id=str(ctx.author.id),
             set_by_name=ctx.author.display_name,
         )
-        bans_info = db.get_global_bans(today)
+        bans_info = get_active_bans()
         embed = build_global_bans_embed(bans_info)
-        embed.title = "✅ 자동 글로벌밴 설정 완료"
+        embed.title = f"✅ 자동 글로벌밴 설정 완료 ({len(result['champions'])}개)"
         await ctx.send(embed=embed)
         return
 
-    # 케이스 3: 스킵
-    if args.lower() in ["없음", "스킵", "skip", "none"]:
-        db.set_global_bans(
-            date_str=today, mode="none", champions=[],
-            set_by_id=str(ctx.author.id),
-            set_by_name=ctx.author.display_name,
-        )
+    # 케이스 3: 삭제 (없음)
+    if args.lower() in ["없음", "스킵", "skip", "none", "삭제", "clear"]:
+        db.clear_current_global_bans()
         await ctx.send(
-            "🚫 오늘 글로벌밴 **스킵** 처리 완료\n"
+            "🗑️ 글로벌밴 **삭제** 완료 — 설정된 밴 없음\n"
             "_팀짜기 시 밴 목록 출력 안 됨_"
         )
         return
@@ -4545,15 +4526,15 @@ async def cmd_global_ban(ctx, *, args: str = ""):
         normalized.append(en_key)
 
     # 저장
-    db.set_global_bans(
-        date_str=today, mode="manual",
+    db.set_current_global_bans(
+        mode="manual",
         champions=normalized,
         set_by_id=str(ctx.author.id),
         set_by_name=ctx.author.display_name,
     )
-    bans_info = db.get_global_bans(today)
+    bans_info = get_active_bans()
     embed = build_global_bans_embed(bans_info)
-    embed.title = f"✅ 오늘 글로벌밴 수동 설정 ({len(normalized)}개)"
+    embed.title = f"✅ 글로벌밴 수동 설정 ({len(normalized)}개)"
     await ctx.send(embed=embed)
 
 
