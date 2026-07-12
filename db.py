@@ -752,15 +752,32 @@ def get_or_create_player(puu_id: str, riot_name: str, riot_tag: str) -> dict:
         FROM player_aliases WHERE riot_name = ? AND riot_tag = ?
     """, (riot_name, riot_tag)).fetchone()
 
-    # 2차: 대소문자 무시 매칭 (kr1 vs KR1 같은 케이스)
+    # 2차: 대소문자 무시 매칭 (Code vs CODE, kr1 vs KR1 같은 케이스)
     if not alias_row:
         alias_row = c.execute("""
             SELECT initial_rating, main_position, sub_positions, riot_name, riot_tag
             FROM player_aliases
             WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
-              AND puu_id IS NULL
             LIMIT 1
         """, (riot_name, riot_tag)).fetchone()
+
+    # 3차: 완전 정규화 매칭 (공백 제거 + 소문자) — "꼬 꼬" vs "꼬꼬" 같은 케이스
+    if not alias_row:
+        from config import normalize_nick
+        target_norm = normalize_nick(riot_name)
+        target_tag_norm = riot_tag.lower() if riot_tag else ""
+        all_aliases = c.execute("""
+            SELECT initial_rating, main_position, sub_positions, riot_name, riot_tag
+            FROM player_aliases
+        """).fetchall()
+        for row_data in all_aliases:
+            stored_name = row_data[3]
+            stored_tag = row_data[4]
+            if (normalize_nick(stored_name) == target_norm and
+                (stored_tag or "").lower() == target_tag_norm):
+                alias_row = row_data
+                print(f"🔗 정규화 매칭: '{riot_name}#{riot_tag}' → '{stored_name}#{stored_tag}'")
+                break
 
     if alias_row:
         rating, main_pos, sub_str, stored_name, stored_tag = alias_row
