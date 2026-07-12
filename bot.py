@@ -5041,55 +5041,77 @@ def build_validation_failure_embed(session_code: str, validation: dict,
 @manager_only()
 async def cmd_force_link_replay(ctx, session_code_arg: str = None):
     """
-    !리플레이강제등록 #260601-01
-    → 매칭 검증을 건너뛰고 리플레이 등록 (운영진 권한)
-    → 자동 매칭이 실패하는 특이 케이스에서만 사용
+    !리플레이강제등록 #260601-01   → 특정 세션에 강제 등록 (매칭 검증 스킵)
+    !리플레이강제등록              → 세션 없이 등록 (봇 꺼진 상태에서 진행한 내전용)
+
+    - 자동 매칭이 실패하는 특이 케이스
+    - 봇 없이 진행한 내전 리플레이 사후 등록
     """
-    if not session_code_arg:
+    # 세션 인자 있음 → 기존 로직 (세션 검증 스킵)
+    if session_code_arg:
+        session_code = session_code_arg.strip("#").strip()
+        session = db.get_scrim_session(session_code)
+        if not session:
+            await ctx.send(f"❌ 세션을 찾을 수 없습니다: `{session_code}`")
+            return
+
+        # 특별내전 세션은 리플레이 등록 불가
+        if session_code in SPECIAL_SESSIONS:
+            await ctx.send(
+                f"🌟 `{session_code}` 는 **특별내전 세션**입니다.\n"
+                "이벤트성 내전이라 강제 등록도 불가합니다."
+            )
+            return
+
+        linked = db.get_session_with_replay(session_code)
+        if linked and linked.get("match_id"):
+            await ctx.send(
+                f"⚠️ `{session_code}` 세션에는 이미 리플레이가 연결되어 있습니다."
+            )
+            return
+
+        PENDING_REPLAY_LINKS[ctx.channel.id] = session_code
+        FORCE_REPLAY_LINKS.add(ctx.channel.id)
+
         await ctx.send(
-            "❌ 사용법: `!리플레이강제등록 #세션코드`\n"
-            "예: `!리플레이강제등록 #260601-01`\n"
-            "_(매칭 검증을 건너뛰고 등록합니다. 신중히 사용하세요!)_"
+            f"⚠️ **강제 등록 모드** — `{session_code}` 세션\n"
+            f"_매칭 검증을 건너뛰고 다음 `.rofl` 파일을 등록합니다._\n"
+            f"이 채널에 `.rofl` 파일을 업로드해주세요. (5분 만료)"
         )
+
+        async def expire():
+            await asyncio.sleep(300)
+            if PENDING_REPLAY_LINKS.get(ctx.channel.id) == session_code:
+                PENDING_REPLAY_LINKS.pop(ctx.channel.id, None)
+                FORCE_REPLAY_LINKS.discard(ctx.channel.id)
+                try:
+                    await ctx.send(f"⏱️ `{session_code}` 강제 등록 대기가 만료되었습니다.")
+                except Exception:
+                    pass
+        asyncio.create_task(expire())
         return
 
-    session_code = session_code_arg.strip("#").strip()
-    session = db.get_scrim_session(session_code)
-    if not session:
-        await ctx.send(f"❌ 세션을 찾을 수 없습니다: `{session_code}`")
-        return
-
-    # 특별내전 세션은 리플레이 등록 불가
-    if session_code in SPECIAL_SESSIONS:
-        await ctx.send(
-            f"🌟 `{session_code}` 는 **특별내전 세션**입니다.\n"
-            "이벤트성 내전이라 강제 등록도 불가합니다."
-        )
-        return
-
-    linked = db.get_session_with_replay(session_code)
-    if linked and linked.get("match_id"):
-        await ctx.send(
-            f"⚠️ `{session_code}` 세션에는 이미 리플레이가 연결되어 있습니다."
-        )
-        return
-
-    PENDING_REPLAY_LINKS[ctx.channel.id] = session_code
+    # 세션 인자 없음 → 세션 없이 등록 (봇 꺼진 상태 내전)
+    # FORCE_REPLAY_LINKS만 마킹 (PENDING_REPLAY_LINKS는 안 씀)
     FORCE_REPLAY_LINKS.add(ctx.channel.id)
 
     await ctx.send(
-        f"⚠️ **강제 등록 모드** — `{session_code}` 세션\n"
-        f"_매칭 검증을 건너뛰고 다음 `.rofl` 파일을 등록합니다._\n"
-        f"이 채널에 `.rofl` 파일을 업로드해주세요. (5분 만료)"
+        "⚠️ **세션 없이 강제 등록 모드**\n"
+        "_매칭 검증 없이 리플레이만 등록합니다. (봇 꺼진 상태에서 진행한 내전용)_\n"
+        "이 채널에 `.rofl` 파일을 업로드해주세요. (5분 만료)\n\n"
+        "**주의:**\n"
+        "• 리플레이의 10명 참가자 모두 클랜원으로 등록되어 있어야 정상 반영됩니다.\n"
+        "• 게스트 자리 판별 불가 → 매칭되는 모든 인원이 레이팅 반영 대상\n"
+        "• 세션 없이 매치 ID로만 저장됩니다."
     )
 
     async def expire():
         await asyncio.sleep(300)
-        if PENDING_REPLAY_LINKS.get(ctx.channel.id) == session_code:
-            PENDING_REPLAY_LINKS.pop(ctx.channel.id, None)
+        # 세션 인자 있는 경우와 구분하기 위해 채널 ID가 PENDING에 없는지도 확인
+        if ctx.channel.id in FORCE_REPLAY_LINKS and ctx.channel.id not in PENDING_REPLAY_LINKS:
             FORCE_REPLAY_LINKS.discard(ctx.channel.id)
             try:
-                await ctx.send(f"⏱️ `{session_code}` 강제 등록 대기가 만료되었습니다.")
+                await ctx.send("⏱️ 세션 없이 강제 등록 대기가 만료되었습니다.")
             except Exception:
                 pass
     asyncio.create_task(expire())
