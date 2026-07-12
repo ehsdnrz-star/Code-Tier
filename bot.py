@@ -12,6 +12,7 @@ import os
 import asyncio
 import sqlite3
 from datetime import datetime, timedelta
+from typing import Optional
 
 import discord
 from champion_kr import to_korean as champ_kr
