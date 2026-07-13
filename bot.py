@@ -1344,6 +1344,142 @@ async def cmd_auto_link(ctx):
     await confirm.edit(embed=done)
 
 
+@bot.command(name="등록목록엑셀", aliases=["listexcel", "listcsv", "excel", "export"])
+@manager_only()
+async def cmd_list_excel(ctx):
+    """
+    !등록목록엑셀
+    → 등록된 모든 클랜원 정보를 CSV 파일로 첨부 (Excel에서 바로 열림)
+
+    포함 정보:
+      유형(본계정/부계정), 라이엇 닉, 태그, 초기점수, 현재점수, 티어,
+      메인 포지션, 서브 포지션, 서브 배율, 승/패, 승률, 연승, 디스코드 매핑, PUUID
+    """
+    import csv
+    import io
+    from datetime import datetime
+    from config import get_tier_info, POSITION_KR
+
+    # 데이터 수집
+    all_aliases = db.list_all_aliases(include_subs=True)
+    if not all_aliases:
+        await ctx.send("❌ 등록된 클랜원이 없습니다.")
+        return
+
+    # 각 alias의 상세 정보 수집
+    rows = []
+    for a in all_aliases:
+        stats = db.get_player_stats(a["riot_name"])
+
+        # 유형 판별
+        parent_name = a.get("parent_riot_name")
+        parent_tag = a.get("parent_riot_tag")
+        if a["riot_name"].startswith("게스트/"):
+            type_str = "게스트"
+        elif parent_name:
+            type_str = f"부계정 (본: {parent_name})"
+        else:
+            type_str = "본계정"
+
+        # 포지션
+        main_pos = POSITION_KR.get(a.get("main_position", ""), a.get("main_position", ""))
+        sub_positions = a.get("sub_positions", [])
+        sub_pos_str = " / ".join(
+            f"{i+1}:{POSITION_KR.get(p, p)}" for i, p in enumerate(sub_positions) if p
+        )
+        sub_mults = a.get("sub_mults", []) or []
+        custom_mults = []
+        for i, m in enumerate(sub_mults):
+            if m is not None:
+                custom_mults.append(f"{i+1}:{int(m*100)}%")
+        custom_mults_str = ", ".join(custom_mults) if custom_mults else ""
+
+        # 점수 / 티어
+        current_rating = stats["rating"] if stats else a.get("initial_rating", 0)
+        tier_info = get_tier_info(current_rating)
+
+        # 승률
+        wins = stats["wins"] if stats else 0
+        losses = stats["losses"] if stats else 0
+        total = wins + losses
+        winrate = (wins / total * 100) if total > 0 else 0
+        streak = stats.get("streak", 0) if stats else 0
+        if streak >= 3:
+            streak_str = f"{streak}연승"
+        elif streak <= -3:
+            streak_str = f"{abs(streak)}연패"
+        else:
+            streak_str = ""
+
+        # 디스코드 매핑 여부
+        discord_id = ""
+        conn = db.get_conn()
+        c = conn.cursor()
+        d_row = c.execute("""
+            SELECT discord_id FROM discord_alias_link
+            WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
+        """, (a["riot_name"], a["riot_tag"])).fetchone()
+        conn.close()
+        if d_row:
+            discord_id = d_row[0]
+
+        # PUUID 짧게
+        puu_short = (a.get("puu_id") or "")[:20] + "..." if a.get("puu_id") else "미매핑"
+
+        rows.append({
+            "유형": type_str,
+            "라이엇 닉": a["riot_name"],
+            "태그": a["riot_tag"],
+            "초기 점수": int(a.get("initial_rating", 0)),
+            "현재 점수": int(current_rating),
+            "티어": tier_info["label"],
+            "메인 포지션": main_pos,
+            "서브 포지션": sub_pos_str,
+            "커스텀 배율": custom_mults_str,
+            "승": wins,
+            "패": losses,
+            "총 게임": total,
+            "승률(%)": f"{winrate:.1f}" if total > 0 else "",
+            "연승/연패": streak_str,
+            "디스코드 ID": discord_id,
+            "PUUID": puu_short,
+        })
+
+    # 정렬: 본계정 → 부계정 → 게스트, 점수 내림차순
+    def sort_key(r):
+        type_order = 0 if r["유형"] == "본계정" else (1 if "부계정" in r["유형"] else 2)
+        return (type_order, -r["현재 점수"])
+    rows.sort(key=sort_key)
+
+    # CSV 생성 (UTF-8 with BOM — 엑셀에서 한글 정상 표시)
+    output = io.StringIO()
+    output.write("\ufeff")  # BOM
+    fieldnames = list(rows[0].keys())
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+
+    csv_bytes = output.getvalue().encode("utf-8")
+    file_obj = io.BytesIO(csv_bytes)
+    filename = f"clan_members_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+
+    # 통계 요약
+    본계정_수 = sum(1 for r in rows if r["유형"] == "본계정")
+    부계정_수 = sum(1 for r in rows if "부계정" in r["유형"])
+    게스트_수 = sum(1 for r in rows if r["유형"] == "게스트")
+
+    embed = discord.Embed(
+        title="📊 등록 클랜원 목록 — CSV",
+        description=(
+            f"총 **{len(rows)}건** ({본계정_수}명 본계정 / {부계정_수}명 부계정 / {게스트_수}명 게스트)\n"
+            "_UTF-8 BOM 인코딩 — Excel에서 바로 열립니다._"
+        ),
+        color=0x2ECC71,
+    )
+    await ctx.send(embed=embed, file=discord.File(fp=file_obj, filename=filename))
+
+
 @bot.command(name="등록요약", aliases=["summary"])
 async def cmd_list_summary(ctx):
     """등록된 클랜원 한 줄 요약 (인원수 + 매칭 통계 포함)"""
@@ -3318,6 +3454,149 @@ async def cmd_match_test(ctx, member: discord.Member = None):
     )
 
     await ctx.send(embed=embed)
+
+
+@bot.command(name="매핑리셋", aliases=["resetmapping", "재매핑"])
+@manager_only()
+async def cmd_reset_mapping(ctx, *, name: str = None):
+    """
+    !매핑리셋 닉네임
+    → 잘못된 PUUID 매핑을 초기화 (100점 등록 오류 등 복구용)
+
+    처리:
+      1. alias의 puu_id → NULL 리셋
+      2. 그 PUUID로 잘못 등록된 players 데이터 삭제
+      3. 매치 이력(match_players)은 유지 (통계 손실 방지)
+
+    다음 리플레이 등록 시 정규화 매칭으로 정상 alias에 자동 연결됨.
+    """
+    if not name:
+        await ctx.send(
+            "❌ 사용법: `!매핑리셋 닉네임`\n"
+            "예: `!매핑리셋 꼬 꼬`\n"
+            "_잘못된 PUUID 매핑을 리셋해서 다음 리플레이 등록 시 정상 매칭되도록 합니다._"
+        )
+        return
+
+    name = name.strip()
+    # # 있으면 닉만 추출
+    if "#" in name:
+        name = name.split("#")[0].strip()
+
+    # 정규화로 alias 검색
+    from config import normalize_nick
+    target_norm = normalize_nick(name)
+    all_aliases = db.list_all_aliases(include_subs=True)
+    matched = None
+    for a in all_aliases:
+        if normalize_nick(a["riot_name"]) == target_norm:
+            matched = a
+            break
+
+    if not matched:
+        await ctx.send(f"❌ `{name}` alias를 찾을 수 없습니다.")
+        return
+
+    riot_name = matched["riot_name"]
+    riot_tag = matched["riot_tag"]
+    current_puu_id = matched.get("puu_id")
+
+    # 현재 상태 확인
+    conn = db.get_conn()
+    c = conn.cursor()
+
+    # 그 puu_id로 등록된 player 정보
+    player_row = None
+    if current_puu_id:
+        player_row = c.execute("""
+            SELECT rating, wins, losses FROM players WHERE puu_id = ?
+        """, (current_puu_id,)).fetchone()
+    conn.close()
+
+    # 확인 메시지
+    info_lines = [
+        f"**대상 alias**: `{riot_name}#{riot_tag}` (initial {matched.get('initial_rating', '?')}점)",
+        f"**현재 매핑된 PUUID**: `{current_puu_id or '없음'}`",
+    ]
+    if player_row:
+        info_lines.append(f"**players 데이터**: {player_row[0]}점, {player_row[1]}승 {player_row[2]}패")
+    else:
+        info_lines.append("**players 데이터**: 없음")
+
+    info_lines.append("")
+    info_lines.append("**다음 작업을 수행합니다:**")
+    info_lines.append("1. alias의 puu_id → NULL 리셋")
+    if current_puu_id and player_row:
+        info_lines.append(f"2. players에서 puu_id `{current_puu_id[:20]}...` 삭제")
+    info_lines.append("3. 매치 이력(match_players)은 유지")
+    info_lines.append("")
+    info_lines.append("**다음 리플레이 등록 시** 정규화 매칭으로 이 alias에 자동 재연결됩니다.")
+    info_lines.append("")
+    info_lines.append("⚠️ 진행하려면 30초 안에 ✅ 클릭")
+
+    embed = discord.Embed(
+        title="🔄 매핑 리셋 확인",
+        description="\n".join(info_lines),
+        color=0xFF9900,
+    )
+    msg = await ctx.send(embed=embed)
+    await msg.add_reaction("✅")
+    await msg.add_reaction("❌")
+
+    def check(reaction, user):
+        return (user == ctx.author and str(reaction.emoji) in ["✅", "❌"]
+                and reaction.message.id == msg.id)
+
+    try:
+        reaction, _ = await bot.wait_for("reaction_add", timeout=30.0, check=check)
+    except asyncio.TimeoutError:
+        await ctx.send("⏱️ 시간 초과 — 매핑 리셋 취소됨")
+        return
+
+    if str(reaction.emoji) == "❌":
+        await ctx.send("❌ 매핑 리셋 취소됨")
+        return
+
+    # 실행
+    conn = db.get_conn()
+    c = conn.cursor()
+    try:
+        # 1. alias의 puu_id NULL 리셋
+        c.execute("""
+            UPDATE player_aliases SET puu_id = NULL
+            WHERE riot_name = ? AND riot_tag = ?
+        """, (riot_name, riot_tag))
+        alias_updated = c.rowcount
+
+        # 2. players에서 삭제 (있을 때만)
+        players_deleted = 0
+        if current_puu_id:
+            c.execute("DELETE FROM players WHERE puu_id = ?", (current_puu_id,))
+            players_deleted = c.rowcount
+
+        conn.commit()
+
+        result_embed = discord.Embed(
+            title="✅ 매핑 리셋 완료",
+            color=0x00CC88,
+        )
+        result_embed.add_field(name="alias puu_id 리셋", value=f"{alias_updated}건", inline=True)
+        result_embed.add_field(name="players 삭제", value=f"{players_deleted}건", inline=True)
+        result_embed.add_field(
+            name="다음 단계",
+            value=(
+                "다음 리플레이 등록 시 자동으로:\n"
+                f"→ `{riot_name}#{riot_tag}` alias에 새 PUUID 매핑\n"
+                f"→ initial {matched.get('initial_rating', '?')}점부터 정상 시작"
+            ),
+            inline=False,
+        )
+        await ctx.send(embed=result_embed)
+    except Exception as e:
+        conn.rollback()
+        await ctx.send(f"❌ 실행 실패: {e}")
+    finally:
+        conn.close()
 
 
 @bot.command(name="디버그", aliases=["debug", "rawdata"])
