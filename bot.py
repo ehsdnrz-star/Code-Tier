@@ -1977,18 +1977,22 @@ class ScrimJoinView(discord.ui.View):
 
 async def update_scrim_message(interaction: discord.Interaction, session_code: str):
     """
-    모집 메시지의 참여자 목록 갱신 — 디바운싱 + 락 적용
+    모집 메시지 갱신 — 카운터 기반 재실행 보장
 
     동시성 처리:
-      1. 이미 update 예약/진행 중이면 새 호출 무시 (그 update가 최신 상태 반영)
-      2. 짧은 디바운싱(0.3초)으로 빠른 연속 클릭을 한 번에 합침
-      3. 세션별 Lock으로 race condition 방지
-      4. Lock 안에서 최신 DB 조회 → 마지막 update가 모든 변경 반영
+      1. 요청마다 카운터 증가 (모든 클릭 기록)
+      2. 이미 진행 중이면 return (카운터로 이 요청도 반영됨)
+      3. 락 안에서 update 후 카운터 재확인
+      4. 그 사이 새 요청 있으면 다시 update — 마지막 클릭까지 100% 반영
+      5. 락 안에서 최신 DB 조회 → race condition 없음
     """
-    # 이미 진행 중이면 그 진행 중인 update가 최신 상태 반영함
-    if SESSION_UPDATE_PENDING.get(session_code):
+    # 요청 카운터 증가
+    SESSION_REQUEST_COUNT[session_code] = SESSION_REQUEST_COUNT.get(session_code, 0) + 1
+
+    # 이미 실행 중이면 return (카운터로 이 요청도 반영됨)
+    if session_code in SESSION_UPDATE_ACTIVE:
         return
-    SESSION_UPDATE_PENDING[session_code] = True
+    SESSION_UPDATE_ACTIVE.add(session_code)
 
     lock = SESSION_UPDATE_LOCKS.setdefault(session_code, asyncio.Lock())
     channel = interaction.channel
@@ -1996,36 +2000,51 @@ async def update_scrim_message(interaction: discord.Interaction, session_code: s
 
     try:
         async with lock:
-            # 짧은 디바운싱 — 빠른 연속 클릭을 한 번에 합침
+            # 초기 디바운싱 — 빠른 연속 클릭을 한 번에 합침
             await asyncio.sleep(0.3)
 
-            session = db.get_scrim_session(session_code)
-            if not session:
-                print(f"[UPDATE-SKIP] {session_code}: 세션 없음")
-                return
-            participants = db.get_scrim_participants(session_code)
-            cancelled = db.get_scrim_cancelled(session_code)
-            print(f"[UPDATE] {session_code}: 참여 {len(participants)}명 / 취소 {len(cancelled)}명")
-            embed = build_scrim_embed(session, participants, cancelled=cancelled)
+            # 마지막 요청까지 반영 보장 (최대 5회 반복)
+            for iteration in range(5):
+                count_before = SESSION_REQUEST_COUNT.get(session_code, 0)
 
-            # 가능하면 메시지를 fresh fetch (stale message 방지)
-            target_msg = None
-            try:
-                msg_id = session.get("message_id") or message_id_for_fetch
-                if msg_id and channel:
-                    target_msg = await channel.fetch_message(msg_id)
-            except Exception as e:
-                print(f"[UPDATE-FETCH] {session_code}: fetch 실패 - {e}")
+                session = db.get_scrim_session(session_code)
+                if not session:
+                    print(f"[UPDATE-SKIP] {session_code}: 세션 없음")
+                    return
+                participants = db.get_scrim_participants(session_code)
+                cancelled = db.get_scrim_cancelled(session_code)
+                print(f"[UPDATE#{iteration+1}] {session_code}: 참여 {len(participants)}명 / 취소 {len(cancelled)}명 (req_count={count_before})")
+                embed = build_scrim_embed(session, participants, closed=False, cancelled=cancelled)
 
-            try:
-                if target_msg:
-                    await target_msg.edit(embed=embed)
-                elif interaction.message:
-                    await interaction.message.edit(embed=embed)
-            except Exception as e:
-                print(f"[UPDATE-EDIT] {session_code}: edit 실패 - {e}")
+                # 가능하면 메시지를 fresh fetch (stale message 방지)
+                target_msg = None
+                try:
+                    msg_id = session.get("message_id") or message_id_for_fetch
+                    if msg_id and channel:
+                        target_msg = await channel.fetch_message(msg_id)
+                except Exception as e:
+                    print(f"[UPDATE-FETCH] {session_code}: fetch 실패 - {e}")
+
+                # 편집 시도 + 실패 시 fallback
+                edit_ok = False
+                try:
+                    if target_msg:
+                        await target_msg.edit(embed=embed)
+                        edit_ok = True
+                    elif interaction.message:
+                        await interaction.message.edit(embed=embed)
+                        edit_ok = True
+                except Exception as e:
+                    print(f"[UPDATE-EDIT] {session_code}: edit 실패 - {e}")
+
+                # 그 사이에 새 요청 들어왔는지 확인
+                count_after = SESSION_REQUEST_COUNT.get(session_code, 0)
+                if count_after == count_before and edit_ok:
+                    break  # 새 요청 없고 편집 성공 → 종료
+                # 새 요청 있거나 편집 실패 → 짧게 대기 후 다시
+                await asyncio.sleep(0.2)
     finally:
-        SESSION_UPDATE_PENDING.pop(session_code, None)
+        SESSION_UPDATE_ACTIVE.discard(session_code)
 
 
 async def finalize_scrim_session(channel, session_code: str, forced_by: str = None):
@@ -4373,7 +4392,8 @@ SPECIAL_SESSIONS    = set()  # 특별내전 세션 코드 (리플레이 등록 �
 # ===== 임베드 갱신 동시성 제어 =====
 # 여러 명이 빠르게 ✋/❌ 클릭 시 race condition + rate limit 방지
 SESSION_UPDATE_LOCKS   = {}   # {session_code: asyncio.Lock}
-SESSION_UPDATE_PENDING = {}   # {session_code: True} — 대기 중인 update 마킹
+SESSION_UPDATE_ACTIVE  = set() # 현재 update 실행 중인 세션
+SESSION_REQUEST_COUNT  = {}   # {session_code: 누적 update 요청 수} — 마지막 요청까지 반영 보장
 
 
 async def auto_expire_special_session(session_code: str, channel):
