@@ -27,6 +27,7 @@ from config import (
     normalize_position, get_tier_info, tier_to_rating_range
 )
 import db
+import mileage_util
 from rating import calculate_rating_change
 from team_balance import auto_balance, get_player_positions, split_20_to_two_balanced_games, split_by_rating_tier
 from rofl_handler import (
@@ -425,6 +426,38 @@ async def process_match(match_info: dict, uploaded_by: str, exclude_puuids: set 
                 "streak_note":   rating_result["streak_note"],
             })
 
+    # ============================================================
+    # 마일리지 자동 지급 (웹 연동)
+    # - 참여 +50 MP (전원)
+    # - 승리 +20 MP 추가 (승자만)
+    # - MVP +30 MP 추가 (contribution 최고)
+    # ============================================================
+    try:
+        # results에서 마일리지 지급용 데이터 추출
+        mileage_data = []
+        for r in results:
+            # puu_id 조회
+            player_info_row = db.get_player_by_riot_name(r["riot_name"], r["riot_tag"])
+            if not player_info_row:
+                continue
+            mileage_data.append({
+                "puu_id": player_info_row["puu_id"],
+                "won": r["won"],
+                "contribution_score": r["contribution"],
+            })
+
+        if mileage_data:
+            award_result = mileage_util.award_match_mileage(
+                match_info["match_id"],
+                mileage_data
+            )
+            awarded_count = len(award_result.get("awarded", []))
+            if awarded_count > 0:
+                print(f"[MILEAGE] 매치 {match_info['match_id']}: {awarded_count}명에게 지급")
+    except Exception as e:
+        print(f"[MILEAGE] 지급 실패: {e}")
+        import traceback
+        traceback.print_exc()
     return results
 
 
@@ -5590,5 +5623,153 @@ async def cmd_help(ctx):
 # ============================================================
 # 실행
 # ============================================================
+# ============================================================
+# 마일리지 명령어
+# ============================================================
+@bot.command(name="마일리지", aliases=["포인트", "mp"])
+async def cmd_mileage(ctx):
+    """
+    !마일리지
+    → 내 현재 마일리지 잔액 + 최근 이력 표시
+    """
+    discord_id = str(ctx.author.id)
+
+    balance = mileage_util.get_balance(discord_id)
+    logs = mileage_util.get_recent_logs(discord_id, limit=10)
+
+    embed = discord.Embed(
+        title=f"💎 {ctx.author.display_name}님의 마일리지",
+        color=0xF59E0B,
+    )
+    embed.add_field(
+        name="💰 현재 잔액",
+        value=f"**{balance['current_points']:,}** MP",
+        inline=True,
+    )
+    embed.add_field(
+        name="📊 누적 획득",
+        value=f"{balance['total_earned']:,} MP",
+        inline=True,
+    )
+
+    if logs:
+        history_lines = []
+        for log in logs[:10]:
+            sign = "+" if log["delta"] > 0 else ""
+            date = log["created_at"][:10] if log.get("created_at") else ""
+            emoji = "🟢" if log["delta"] > 0 else "🔴"
+            history_lines.append(
+                f"{emoji} `{sign}{log['delta']:,}` MP · {log['reason']} ({date})"
+            )
+        embed.add_field(
+            name="📜 최근 이력 (최대 10건)",
+            value="\n".join(history_lines) or "이력 없음",
+            inline=False,
+        )
+    else:
+        embed.add_field(
+            name="📜 최근 이력",
+            value="_아직 이력이 없어요_",
+            inline=False,
+        )
+
+    embed.set_footer(text="자세한 이력과 상점은 클랜 웹사이트에서 확인하세요!")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="마일리지지급", aliases=["mpgive", "포인트지급"])
+@manager_only()
+async def cmd_mileage_give(ctx, target: discord.Member = None, amount: int = None, *, reason: str = "운영진 지급"):
+    """
+    !마일리지지급 @유저 500 이벤트 참여 보상
+    → 관리자가 특정 유저에게 마일리지 지급
+
+    !마일리지지급 @유저 -200 잘못 지급 회수
+    → 음수로 차감도 가능
+    """
+    if target is None or amount is None:
+        await ctx.send(
+            "❌ 사용법: `!마일리지지급 @유저 금액 사유`\n"
+            "예: `!마일리지지급 @개프리 500 이벤트 참여 보상`\n"
+            "음수는 차감: `!마일리지지급 @개프리 -200 잘못 지급 회수`"
+        )
+        return
+
+    discord_id = str(target.id)
+    result = mileage_util.add_mileage(
+        discord_id=discord_id,
+        delta=amount,
+        reason=reason,
+        ref_type="manual",
+        ref_id=str(ctx.author.id),
+        created_by=str(ctx.author.id),
+    )
+
+    sign = "+" if amount > 0 else ""
+    emoji = "🟢" if amount > 0 else "🔴"
+
+    embed = discord.Embed(
+        title=f"{emoji} 마일리지 {'지급' if amount > 0 else '차감'} 완료",
+        color=0x22C55E if amount > 0 else 0xEF4444,
+    )
+    embed.add_field(name="대상", value=target.mention, inline=True)
+    embed.add_field(name="변경", value=f"**{sign}{amount:,}** MP", inline=True)
+    embed.add_field(name="사유", value=reason, inline=False)
+    embed.add_field(name="새 잔액", value=f"**{result['new_balance']:,}** MP", inline=True)
+    embed.set_footer(text=f"처리자: {ctx.author.display_name}")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="마일리지랭킹", aliases=["mprank", "포인트랭킹"])
+async def cmd_mileage_ranking(ctx, limit: int = 10):
+    """
+    !마일리지랭킹
+    → 누적 획득 마일리지 TOP N
+    """
+    if limit < 1 or limit > 30:
+        limit = 10
+
+    conn = db.get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT
+                m.discord_id, m.total_earned, m.current_points,
+                dal.riot_name, dal.riot_tag
+            FROM mileage m
+            LEFT JOIN discord_alias_link dal ON m.discord_id = dal.discord_id
+            WHERE m.total_earned > 0
+            ORDER BY m.total_earned DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        await ctx.send("📊 아직 마일리지 이력이 없어요.")
+        return
+
+    lines = []
+    for i, r in enumerate(rows, start=1):
+        if hasattr(r, "keys"):
+            total = r["total_earned"]
+            riot_name = r["riot_name"]
+            riot_tag = r["riot_tag"]
+        else:
+            total = r[1]
+            riot_name = r[3]
+            riot_tag = r[4]
+
+        display = f"{riot_name}" if riot_name else f"<@{r[0] if not hasattr(r, 'keys') else r['discord_id']}>"
+
+        medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"`{i:2d}`"
+        lines.append(f"{medal} **{display}** — `{total:,}` MP")
+
+    embed = discord.Embed(
+        title=f"💎 마일리지 랭킹 TOP {len(rows)}",
+        description="\n".join(lines),
+        color=0xF59E0B,
+    )
+    embed.set_footer(text="누적 획득 기준")
+    await ctx.send(embed=embed)
 if __name__ == "__main__":
     bot.run(DISCORD_TOKEN)

@@ -237,6 +237,76 @@ def init_db():
     """)
     c.execute("CREATE INDEX IF NOT EXISTS idx_nickname_history_puu ON nickname_history(puu_id)")
 
+# ========== 마일리지 시스템 (웹 연동) ==========
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS mileage (
+            discord_id TEXT PRIMARY KEY,
+            current_points INTEGER DEFAULT 0,
+            total_earned INTEGER DEFAULT 0,
+            updated_at TEXT
+        )
+    """)
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS mileage_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            discord_id TEXT,
+            delta INTEGER,
+            reason TEXT,
+            ref_type TEXT,
+            ref_id TEXT,
+            created_at TEXT,
+            created_by TEXT
+        )
+    """)
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS mileage_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            description TEXT,
+            price INTEGER,
+            image_url TEXT,
+            stock INTEGER DEFAULT -1,
+            active INTEGER DEFAULT 1,
+            display_order INTEGER DEFAULT 0,
+            created_at TEXT
+        )
+    """)
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS mileage_purchase (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            discord_id TEXT,
+            item_id INTEGER,
+            item_name TEXT,
+            price INTEGER,
+            status TEXT DEFAULT 'pending',
+            purchased_at TEXT,
+            fulfilled_at TEXT,
+            fulfilled_by TEXT,
+            memo TEXT
+        )
+    """)
+
+    # 기본 상품 4개 (없을 때만 추가)
+    existing = c.execute("SELECT COUNT(*) FROM mileage_items").fetchone()[0]
+    if existing == 0:
+        default_items = [
+            ("스타벅스 아메리카노 (Tall)", "스타벅스 아메리카노 Tall 1잔 기프티콘", 5000, 1),
+            ("배달의민족 상품권 1만원", "배달의민족 1만원권", 10000, 2),
+            ("문화상품권 2만 5천원", "문화상품권 25,000원", 25000, 3),
+            ("상품권 10만원", "원하는 상품권 10만원 (사전 협의)", 100000, 4),
+        ]
+        from datetime import datetime
+        now = datetime.now().isoformat()
+        for name, desc, price, order in default_items:
+            c.execute("""
+                INSERT INTO mileage_items
+                (name, description, price, stock, active, display_order, created_at)
+                VALUES (?, ?, ?, -1, 1, ?, ?)
+            """, (name, desc, price, order, now))
+
     # ===== 마이그레이션 (기존 DB의 컬럼 누락 보완) =====
     # matches 테이블에 session_code 컬럼이 없으면 추가
     try:
@@ -846,6 +916,33 @@ def get_or_create_player(puu_id: str, riot_name: str, riot_tag: str) -> dict:
         "wins": 0, "losses": 0, "current_streak": 0
     }
 
+def get_player_by_riot_name(riot_name: str, riot_tag: str) -> Optional[dict]:
+    """
+    riot_name + riot_tag → player 정보 조회
+    (마일리지 지급용, 대소문자/공백 무관)
+    """
+    conn = get_conn()
+    try:
+        row = conn.execute("""
+            SELECT puu_id, riot_name, riot_tag, rating
+            FROM players
+            WHERE LOWER(riot_name) = LOWER(?) AND LOWER(riot_tag) = LOWER(?)
+            LIMIT 1
+        """, (riot_name, riot_tag)).fetchone()
+
+        if not row:
+            return None
+
+        if hasattr(row, "keys"):
+            return dict(row)
+        return {
+            "puu_id": row[0],
+            "riot_name": row[1],
+            "riot_tag": row[2],
+            "rating": row[3],
+        }
+    finally:
+        conn.close()
 
 # ============================================================
 # 경기 기록 저장
